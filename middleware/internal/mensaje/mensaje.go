@@ -26,6 +26,11 @@ func Construir(topico string, payload interface{}, opciones ...middleware.Public
 	if err != nil {
 		return middleware.Mensaje{}, err
 	}
+	// El nivel de control (swctl/...) está reservado para el sistema: un
+	// cliente del middleware no puede publicar ahí.
+	if middleware.EsTopicoControl(canon) {
+		return middleware.Mensaje{}, middleware.ErrTopicoControl
+	}
 
 	mensaje := middleware.Mensaje{Original: true, Topico: canon, Interno: false}
 

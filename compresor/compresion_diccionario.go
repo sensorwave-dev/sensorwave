@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"io"
 )
 
 // CompresorDiccionario implementa compresión por diccionario para datos categóricos
@@ -98,6 +99,11 @@ func (c *CompresorDiccionario) Descomprimir(datos []byte) ([]string, error) {
 		return nil, fmt.Errorf("error leyendo número de entradas: %v", err)
 	}
 
+	// Cada entrada ocupa al menos 2 bytes (su longitud)
+	if int(numEntradas)*2 > reader.Len() {
+		return nil, corrupto("el diccionario declara %d entradas con %d bytes", numEntradas, reader.Len())
+	}
+
 	// Leer diccionario
 	entradas := make([]string, numEntradas)
 	for i := uint16(0); i < numEntradas; i++ {
@@ -107,9 +113,12 @@ func (c *CompresorDiccionario) Descomprimir(datos []byte) ([]string, error) {
 			return nil, fmt.Errorf("error leyendo longitud de string %d: %v", i, err)
 		}
 
-		// Leer el string
+		// Leer el string (lectura completa: Read devolvía menos bytes sin error)
+		if int(strLen) > reader.Len() {
+			return nil, corrupto("entrada %d de %d bytes con %d bytes restantes", i, strLen, reader.Len())
+		}
 		strBytes := make([]byte, strLen)
-		if _, err := reader.Read(strBytes); err != nil {
+		if _, err := io.ReadFull(reader, strBytes); err != nil {
 			return nil, fmt.Errorf("error leyendo string %d: %v", i, err)
 		}
 		entradas[i] = string(strBytes)
@@ -132,7 +141,7 @@ func (c *CompresorDiccionario) Descomprimir(datos []byte) ([]string, error) {
 	resultado := make([]string, len(indices))
 	for i, idx := range indices {
 		if idx >= numEntradas {
-			return nil, fmt.Errorf("índice fuera de rango: %d (máximo %d)", idx, numEntradas-1)
+			return nil, corrupto("índice fuera de rango: %d (%d entradas)", idx, numEntradas)
 		}
 		resultado[i] = entradas[idx]
 	}

@@ -48,7 +48,9 @@ type ResultadoConsultaPunto struct {
 	Series             []string // Nombres de series ordenados alfabéticamente
 	Tiempos            []int64  // Timestamp del punto por serie (Unix nanosegundos)
 	Valores            []any    // Valor del punto por serie
+	Nodos              []string // Nodo de cada elemento de Series (solo en consultas globales): dos nodos pueden tener el mismo path
 	NodosNoDisponibles []string // IDs de nodos que no respondieron (solo en consultas globales)
+	SeriesIncompletas  []string // Series con datos de S3 que no se pudieron leer (solo en consultas globales)
 }
 
 // ResultadoConsultaRango representa el resultado de una consulta de rango en formato tabular.
@@ -58,7 +60,9 @@ type ResultadoConsultaRango struct {
 	Series             []string // Columnas: nombres de series ordenados alfabéticamente
 	Tiempos            []int64  // Filas: timestamps únicos ordenados ascendente (Unix nanosegundos)
 	Valores            [][]any  // Matriz [fila][columna], nil = valor faltante
+	Nodos              []string // Nodo de cada elemento de Series (solo en consultas globales): dos nodos pueden tener el mismo path
 	NodosNoDisponibles []string // IDs de nodos que no respondieron (solo en consultas globales)
+	SeriesIncompletas  []string // Series con datos de S3 que no se pudieron leer (solo en consultas globales)
 }
 
 // RespuestaConsultaRango respuesta con resultado tabular de consulta por rango
@@ -97,7 +101,9 @@ type ResultadoAgregacion struct {
 	Series             []string         // Nombres de series ordenados alfabéticamente
 	Agregaciones       []TipoAgregacion // Lista ordenada de agregaciones calculadas
 	Valores            [][]float64      // Matriz [agregacion][serie]
+	Nodos              []string         // Nodo de cada elemento de Series (solo en consultas globales): dos nodos pueden tener el mismo path
 	NodosNoDisponibles []string         // IDs de nodos que no respondieron (solo en consultas globales)
+	SeriesIncompletas  []string         // Series con datos de S3 que no se pudieron leer (solo en consultas globales)
 }
 
 // RespuestaConsultaAgregacion respuesta con resultado de agregación columnar
@@ -117,7 +123,9 @@ type ResultadoAgregacionTemporal struct {
 	Tiempos            []int64          // Filas: inicio de cada bucket (Unix nanosegundos)
 	Agregaciones       []TipoAgregacion // Lista ordenada de agregaciones calculadas
 	Valores            [][][]float64    // Matriz [agregacion][bucket][serie], math.NaN() = sin datos
+	Nodos              []string         // Nodo de cada elemento de Series (solo en consultas globales): dos nodos pueden tener el mismo path
 	NodosNoDisponibles []string         // IDs de nodos que no respondieron (solo en consultas globales)
+	SeriesIncompletas  []string         // Series con datos de S3 que no se pudieron leer (solo en consultas globales)
 }
 
 // RespuestaConsultaAgregacionTemporal respuesta con resultado de downsampling en formato matricial

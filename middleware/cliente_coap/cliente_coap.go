@@ -6,13 +6,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"net/url"
 	"sync"
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/net/blockwise"
 	obs "github.com/plgd-dev/go-coap/v3/net/client"
+	"github.com/plgd-dev/go-coap/v3/options"
 	"github.com/plgd-dev/go-coap/v3/udp"
 	"github.com/plgd-dev/go-coap/v3/udp/client"
 	"github.com/sensorwave-dev/sensorwave/middleware"
@@ -22,11 +25,38 @@ import (
 
 var ruta string = "/sensorwave"
 
-// Constantes de reconexión
+// TimeoutPublicar limita la espera de la respuesta a una publicación (y a la
+// baja de una observación). Antes se usaba context.Background(): con el
+// servidor caído, Publicar podía quedar esperando y frenar la acción de una
+// regla (y con ella a Insertar).
+var TimeoutPublicar = 30 * time.Second
+
+// timeoutPing es la espera de la respuesta al ping con que Conectar verifica
+// que haya un servidor (udp.Dial "conecta" aunque no lo haya).
+const timeoutPing = 3 * time.Second
+
+// maxAgeDefecto es el Max-Age que se asume si la notificación no lo trae
+// (RFC 7252 §5.10.5).
+const maxAgeDefecto = 60 * time.Second
+
+// frescura registra, por tópico, cuándo llegó la última notificación y su
+// Max-Age, para el re-registro (RFC 7641 §3.3.1).
+type frescura struct {
+	ultima time.Time
+	maxAge time.Duration
+	espera time.Duration // aleatoria, de 5 a 15 s
+}
+
+func nuevaFrescura(maxAge time.Duration) frescura {
+	return frescura{ultima: time.Now(), maxAge: maxAge, espera: 5*time.Second + time.Duration(rand.Int64N(int64(10*time.Second)))}
+}
+
+// Intentos de Conectar (variable para que las pruebas lo acorten)
+var maxIntentosReconexion = 5
+
 const (
-	maxIntentosReconexion = 5
-	backoffInicial        = 1 * time.Second
-	backoffFactor         = 2
+	backoffInicial = 1 * time.Second
+	backoffFactor  = 2
 )
 
 // tipo del cliente
@@ -35,8 +65,10 @@ type ClienteCoAP struct {
 	direccion     string
 	mu            sync.Mutex
 	observaciones map[string]obs.Observation
-	// Guardar callbacks para re-observación tras reconexión
+	// Guardar callbacks para re-observación
 	callbacks map[string]middleware.CallbackFunc
+	frescuras map[string]frescura
+	fin       chan struct{}
 }
 
 // conectar cliente con backoff exponencial
@@ -47,15 +79,32 @@ func Conectar(host string, puerto string) (*ClienteCoAP, error) {
 		direccion:     servidor,
 		observaciones: make(map[string]obs.Observation),
 		callbacks:     make(map[string]middleware.CallbackFunc),
+		frescuras:     make(map[string]frescura),
+		fin:           make(chan struct{}),
 	}
 
 	delay := backoffInicial
 	var ultimoErr error
 	for intento := 1; intento <= maxIntentosReconexion; intento++ {
-		conn, err := udp.Dial(servidor)
+		// Plazo de las transferencias por bloques: el mismo que el servidor
+		// (el valor por defecto de go-coap, 3 s, no alcanza para 64 KB).
+		// (No hace falta ping propio: el servidor hace ping a los pares en
+		// silencio y go-coap los responde; ver servidor/monitor_coap.go.)
+		conn, err := udp.Dial(servidor,
+			options.WithBlockwise(true, blockwise.SZX1024, 60*time.Second))
 		if err == nil {
-			c.cliente = conn
-			return c, nil
+			// Con UDP, Dial no verifica nada: un ping CoAP confirma que hay un
+			// servidor respondiendo (falencia 73).
+			ctx, cancel := context.WithTimeout(context.Background(), timeoutPing)
+			err = conn.Ping(ctx)
+			cancel()
+			if err == nil {
+				c.cliente = conn
+				go c.vigilarObservaciones()
+				return c, nil
+			}
+			_ = conn.Close()
+			err = fmt.Errorf("el servidor no responde el ping: %w", err)
 		}
 		ultimoErr = err
 		log.Printf("Error al conectarse (intento %d/%d): %v",
@@ -76,8 +125,14 @@ func (c *ClienteCoAP) Desconectar() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	select {
+	case <-c.fin:
+	default:
+		close(c.fin)
+	}
 	c.cliente.Close()
 	c.observaciones = make(map[string]obs.Observation)
+	c.frescuras = make(map[string]frescura)
 	c.callbacks = make(map[string]middleware.CallbackFunc)
 }
 
@@ -94,8 +149,9 @@ func (c *ClienteCoAP) Publicar(topico string, payload interface{}, opciones ...m
 		return fmt.Errorf("%w: %v", errores.ErrPublicacion, err)
 	}
 
-	// publicar en el recurso
-	ctx := context.Background()
+	// publicar en el recurso, con espera acotada
+	ctx, cancel := context.WithTimeout(context.Background(), TimeoutPublicar)
+	defer cancel()
 	query := message.Option{ID: message.URIQuery, Value: []byte("topico=" + url.QueryEscape(topico))}
 	req, err := c.cliente.NewPostRequest(ctx, ruta, message.TextPlain, bytes.NewReader(mensajeBytes), query)
 	if err != nil {
@@ -112,36 +168,131 @@ func (c *ClienteCoAP) Publicar(topico string, payload interface{}, opciones ...m
 	return nil
 }
 
-// suscribir a tópico
-func (c *ClienteCoAP) Suscribir(topico string, callback middleware.CallbackFunc) error {
-	// subscribe al recurso
-	ctx := context.Background()
-	query := message.Option{ID: message.URIQuery, Value: []byte("topico=" + url.QueryEscape(topico))}
+// opcionTopico es la query con el tópico, la misma del registro. go-coap no
+// la repite al cancelar una observación (solo copia la ruta), así que hay que
+// pasarla a Cancel: sin ella el servidor respondía 400 y la observación seguía
+// registrada (cada baja fallaba, y con el re-registro se duplicaban las
+// notificaciones).
+func opcionTopico(topico string) message.Option {
+	return message.Option{ID: message.URIQuery, Value: []byte("topico=" + url.QueryEscape(topico))}
+}
+
+// observar registra una observación del tópico. Cada mensaje recibido
+// (notificación o respuesta al registro) renueva su frescura con el Max-Age
+// que traiga.
+func (c *ClienteCoAP) observar(topico string, callback middleware.CallbackFunc) (obs.Observation, error) {
+	query := opcionTopico(topico)
 	callbackInterno := func(msg *pool.Message) {
-		var mensaje middleware.Mensaje
-		if p, err := msg.ReadBody(); err == nil && len(p) > 0 {
-			err := json.Unmarshal(p, &mensaje)
-			if err != nil {
-				log.Printf("Error al procesar el cuerpo de la solicitud: %v", err)
-				return
-			}
+		maxAge := maxAgeDefecto
+		if v, err := msg.Options().GetUint32(message.MaxAge); err == nil {
+			maxAge = time.Duration(v) * time.Second
 		}
-		// si es un mensaje interno, no lo procesamos
-		if mensaje.Interno {
+		c.mu.Lock()
+		if _, ok := c.callbacks[topico]; ok {
+			c.frescuras[topico] = nuevaFrescura(maxAge)
+		}
+		c.mu.Unlock()
+
+		var mensaje middleware.Mensaje
+		p, err := msg.ReadBody()
+		if err != nil || len(p) == 0 {
+			return // notificación sin cuerpo: no se entrega (falencia 73)
+		}
+		if err := json.Unmarshal(p, &mensaje); err != nil {
+			log.Printf("Error al procesar el cuerpo de la solicitud: %v", err)
+			return
+		}
+		// si es un mensaje interno o no trae tópico, no lo procesamos
+		if mensaje.Interno || mensaje.Topico == "" {
 			return
 		}
 		callback(mensaje.Topico, mensaje.Payload)
 	}
-	observation, err := c.cliente.Observe(ctx, ruta, callbackInterno, query)
+	return c.cliente.Observe(context.Background(), ruta, callbackInterno, query)
+}
+
+// suscribir a tópico
+func (c *ClienteCoAP) Suscribir(topico string, callback middleware.CallbackFunc) error {
+	c.mu.Lock()
+	c.callbacks[topico] = callback
+	c.frescuras[topico] = nuevaFrescura(maxAgeDefecto)
+	c.mu.Unlock()
+	observation, err := c.observar(topico, callback)
 	if err != nil {
+		c.mu.Lock()
+		delete(c.callbacks, topico)
+		delete(c.frescuras, topico)
+		c.mu.Unlock()
 		return fmt.Errorf("%w: %s: %v", errores.ErrSuscripcion, topico, err)
 	}
 
 	c.mu.Lock()
 	c.observaciones[topico] = observation
-	c.callbacks[topico] = callback
 	c.mu.Unlock()
 	return nil
+}
+
+// vigilarObservaciones vuelve a registrar las observaciones que pasan
+// Max-Age + 5-15 s sin notificaciones (RFC 7641 §3.3.1). Repara la pérdida
+// silenciosa de observaciones cuando el servidor se reinicia o las borra tras
+// un corte largo: con UDP, el cliente no recibe ningún error. go-coap no
+// permite reenviar el registro con el mismo token, así que se abre una
+// observación nueva y después se cancela la anterior (como en la Figura 5 del
+// RFC); en el cambio puede llegar alguna notificación duplicada.
+func (c *ClienteCoAP) vigilarObservaciones() {
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-c.fin:
+			return
+		case <-t.C:
+		}
+		ahora := time.Now()
+		var vencidas []string
+		c.mu.Lock()
+		for topico, f := range c.frescuras {
+			if ahora.Sub(f.ultima) >= f.maxAge+f.espera {
+				vencidas = append(vencidas, topico)
+				c.frescuras[topico] = nuevaFrescura(f.maxAge) // próximo intento tras otro Max-Age
+			}
+		}
+		c.mu.Unlock()
+		for _, topico := range vencidas {
+			c.reregistrar(topico)
+		}
+	}
+}
+
+func (c *ClienteCoAP) reregistrar(topico string) {
+	c.mu.Lock()
+	callback, ok := c.callbacks[topico]
+	c.mu.Unlock()
+	if !ok {
+		return
+	}
+	log.Printf("CoAP: sin notificaciones de %s: se vuelve a registrar", topico)
+	nueva, err := c.observar(topico, callback)
+	if err != nil {
+		log.Printf("CoAP: no se pudo volver a registrar %s: %v", topico, err)
+		return
+	}
+	c.mu.Lock()
+	if _, sigue := c.callbacks[topico]; !sigue {
+		c.mu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = nueva.Cancel(ctx, opcionTopico(topico))
+		cancel()
+		return
+	}
+	vieja := c.observaciones[topico]
+	c.observaciones[topico] = nueva
+	c.mu.Unlock()
+	if vieja != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = vieja.Cancel(ctx, opcionTopico(topico))
+		cancel()
+	}
 }
 
 // se desuscribe a un topico. Idempotente: retorna nil si el tópico no estaba
@@ -155,9 +306,12 @@ func (c *ClienteCoAP) Desuscribir(topico string) error {
 	}
 	delete(c.observaciones, topico)
 	delete(c.callbacks, topico)
+	delete(c.frescuras, topico)
 	c.mu.Unlock()
 
-	if err := observation.Cancel(context.Background()); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), TimeoutPublicar)
+	defer cancel()
+	if err := observation.Cancel(ctx, opcionTopico(topico)); err != nil {
 		return fmt.Errorf("%w: %s: %v", errores.ErrDesuscripcion, topico, err)
 	}
 	return nil

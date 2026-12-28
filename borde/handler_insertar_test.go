@@ -29,7 +29,7 @@ func TestHandlerInsertar_JSONEntero(t *testing.T) {
 		CompresionBloque: tipos.LZ4,
 	}))
 
-	marca := time.Date(2016, time.January, 1, 0, 0, 0, 0, time.UTC).UnixNano()
+	marca := time.Date(2021, time.January, 1, 0, 0, 0, 0, time.UTC).UnixNano()
 	cuerpo := `{"path":"compresion/integer/contador/Bits/LZ4","valor":7,"marca_tiempo":` + strconv.FormatInt(marca, 10) + `}`
 	rec := httptest.NewRecorder()
 	HandlerInsertar(gestor)(rec, httptest.NewRequest(http.MethodPost, "/api/insertar", strings.NewReader(cuerpo)))
@@ -63,7 +63,7 @@ func TestHandlerInsertar_BooleanoFalso(t *testing.T) {
 		CompresionBloque: tipos.LZ4,
 	}))
 
-	marca := time.Date(2016, time.January, 1, 0, 0, 0, 0, time.UTC).UnixNano()
+	marca := time.Date(2021, time.January, 1, 0, 0, 0, 0, time.UTC).UnixNano()
 	cuerpo := `{"path":"compresion/boolean/rachas/RLE/LZ4","valor":false,"marca_tiempo":` + strconv.FormatInt(marca, 10) + `}`
 	rec := httptest.NewRecorder()
 	HandlerInsertar(gestor)(rec, httptest.NewRequest(http.MethodPost, "/api/insertar", strings.NewReader(cuerpo)))

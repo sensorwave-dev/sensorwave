@@ -3,7 +3,6 @@ package compresor
 import (
 	"bytes"
 	"fmt"
-	"io"
 
 	"github.com/pierrec/lz4/v4"
 )
@@ -33,15 +32,15 @@ func (c *CompresorLZ4) Comprimir(datos []byte) ([]byte, error) {
 	return comprimido.Bytes(), nil
 }
 
-func (c *CompresorLZ4) Descomprimir(datos []byte) ([]byte, error) {
+func (c *CompresorLZ4) Descomprimir(datos []byte, max int) ([]byte, error) {
 	if len(datos) == 0 {
 		return []byte{}, nil
 	}
 
-	reader := lz4.NewReader(bytes.NewReader(datos))
-	resultado, err := io.ReadAll(reader)
+	// Lectura acotada: un bloque manipulado puede expandirse a varios GiB
+	resultado, err := leerAcotado(lz4.NewReader(bytes.NewReader(datos)), max)
 	if err != nil {
-		return []byte{}, fmt.Errorf("error al descomprimir con LZ4: %v", err)
+		return []byte{}, fmt.Errorf("error al descomprimir con LZ4: %w", err)
 	}
 
 	return resultado, nil

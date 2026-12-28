@@ -7,7 +7,11 @@ import (
 )
 
 func TestMuxHTTP_MetodoNoPermitido(t *testing.T) {
-	mux := muxHTTP()
+	s, err := Nuevo(Config{HTTP: local(), Log: logMudo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := s.muxHTTP()
 
 	casos := []struct {
 		metodo string

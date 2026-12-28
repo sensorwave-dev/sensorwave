@@ -2,9 +2,9 @@ package compresor
 
 import (
 	"bytes"
-	"github.com/klauspost/compress/gzip"
 	"fmt"
-	"io"
+
+	"github.com/klauspost/compress/gzip"
 )
 
 // CompresorGzip implementa compresión Gzip
@@ -40,25 +40,22 @@ func (c *CompresorGzip) Comprimir(datos []byte) ([]byte, error) {
 }
 
 // Descomprimir descomprime los datos usando Gzip
-func (c *CompresorGzip) Descomprimir(datos []byte) ([]byte, error) {
+func (c *CompresorGzip) Descomprimir(datos []byte, max int) ([]byte, error) {
 	// Si no hay datos, retornar vacío
 	if len(datos) == 0 {
 		return []byte{}, nil
 	}
 
-	// Crear reader de gzip
-    descomprimido, err := gzip.NewReader(bytes.NewReader(datos))
+	descomprimido, err := gzip.NewReader(bytes.NewReader(datos))
 	if err != nil {
 		return []byte{}, fmt.Errorf("error al crear reader gzip: %v", err)
 	}
 	defer descomprimido.Close()
-	
-	// Leer datos descomprimidos
-	resultado, err := io.ReadAll(descomprimido)
-	if err != nil {
-		return []byte{}, fmt.Errorf("error al leer datos gzip: %v", err)
-	}
 
-	// Retornar datos descomprimidos
+	// Lectura acotada: un bloque manipulado puede expandirse a varios GiB
+	resultado, err := leerAcotado(descomprimido, max)
+	if err != nil {
+		return []byte{}, fmt.Errorf("error al leer datos gzip: %w", err)
+	}
 	return resultado, nil
 }

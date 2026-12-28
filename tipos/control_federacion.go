@@ -66,6 +66,13 @@ type RespuestaControlConsultaParte struct {
 	Resultado     json.RawMessage `json:"resultado"`
 }
 
+// Códigos de RespuestaControlConsultaError que no indican una falla del
+// nodo: el despachador no lo marca como no disponible por ellos.
+const (
+	CodigoConsultaSinDatos          = "sin_datos"
+	CodigoConsultaSerieNoEncontrada = "serie_no_encontrada"
+)
+
 // RespuestaControlConsultaError indica que la consulta falló
 type RespuestaControlConsultaError struct {
 	Version    int    `json:"version"`
@@ -102,4 +109,94 @@ func ConstruirTopicoConsultaParte(idDespachador, idConsulta string, indice int) 
 // ConstruirTopicoConsultaError devuelve el tópico de error de consulta
 func ConstruirTopicoConsultaError(idDespachador, idConsulta string) string {
 	return fmt.Sprintf(TopicoConsultaError, idDespachador, idConsulta)
+}
+
+// ============================================================================
+// COMANDOS DE ADMINISTRACIÓN (nube -> un borde)
+// ============================================================================
+//
+// Un comando cambia el estado de un nodo (series, reglas, tags). A diferencia
+// de las consultas, el despachador no lo cancela: una vez enviado, el nodo lo
+// aplica completo o lo rechaza. El nodo descarta un comando vencido (la sesión
+// MQTT es persistente y puede entregarlo tarde) y ejecuta una sola vez cada
+// id_comando, aunque QoS 1 lo entregue dos veces.
+
+const (
+	TopicoComandoSolicitud = "swctl/nodos/%s/comando/%s"
+	TopicoComandoRespuesta = "swctl/despachadores/%s/comandos/%s/respuesta"
+)
+
+// OperacionComando identifica la operación de un comando remoto. No hay una
+// operación para insertar datos: los datos nacen en el borde.
+type OperacionComando string
+
+const (
+	ComandoCrearSerie      OperacionComando = "crear_serie"
+	ComandoEliminarSerie   OperacionComando = "eliminar_serie"
+	ComandoCrearRegla      OperacionComando = "crear_regla"
+	ComandoActualizarRegla OperacionComando = "actualizar_regla"
+	ComandoEliminarRegla   OperacionComando = "eliminar_regla"
+	ComandoHabilitarRegla  OperacionComando = "habilitar_regla"
+	ComandoHabilitarMotor  OperacionComando = "habilitar_motor"
+	ComandoActualizarTags  OperacionComando = "actualizar_tags"
+)
+
+// SolicitudControlComando es un comando de administración para un nodo.
+type SolicitudControlComando struct {
+	Version       int               `json:"version"`
+	IDComando     string            `json:"id_comando"`
+	IDNodo        string            `json:"id_nodo"`
+	IDDespachador string            `json:"id_despachador"` // réplica que recibe la respuesta
+	Operacion     OperacionComando  `json:"operacion"`
+	VenceUnixNano int64             `json:"vence_unix_nano"` // después de este instante el nodo no lo ejecuta
+	Argumentos    ArgumentosComando `json:"argumentos"`
+}
+
+// ArgumentosComando lleva el argumento de cada operación:
+//   - crear_serie: Serie
+//   - eliminar_serie: Path
+//   - crear_regla, actualizar_regla: Regla (actualizar_regla conserva si la
+//     regla está activa; eso se cambia con habilitar_regla)
+//   - eliminar_regla: IDRegla
+//   - habilitar_regla: IDRegla y Habilitar
+//   - habilitar_motor: Habilitar
+//   - actualizar_tags: Tags (nil o vacío borra los tags)
+type ArgumentosComando struct {
+	Serie     *Serie            `json:"serie,omitempty"`
+	Path      string            `json:"path,omitempty"`
+	Regla     *Regla            `json:"regla,omitempty"`
+	IDRegla   string            `json:"id_regla,omitempty"`
+	Habilitar bool              `json:"habilitar,omitempty"`
+	Tags      map[string]string `json:"tags,omitempty"`
+}
+
+// RespuestaControlComando es la respuesta del nodo. Estado sigue los códigos
+// HTTP (200, 400, 403, 404, 409, 500) para que el despachador responda lo
+// mismo que respondería el nodo por su propia API. Si el comando se aplicó,
+// Catalogo trae el catálogo del nodo después del cambio.
+type RespuestaControlComando struct {
+	Version      int      `json:"version"`
+	IDComando    string   `json:"id_comando"`
+	IDNodo       string   `json:"id_nodo"`
+	Exito        bool     `json:"exito"`
+	Estado       int      `json:"estado"`
+	Mensaje      string   `json:"mensaje"`
+	Advertencias []string `json:"advertencias,omitempty"`
+	Catalogo     *Nodo    `json:"catalogo,omitempty"`
+}
+
+// ConstruirTopicoComandoSolicitud devuelve el tópico de un comando para un nodo
+func ConstruirTopicoComandoSolicitud(idNodo, idComando string) string {
+	return fmt.Sprintf(TopicoComandoSolicitud, idNodo, idComando)
+}
+
+// ConstruirTopicoComandoRespuesta devuelve el tópico de la respuesta a un comando
+func ConstruirTopicoComandoRespuesta(idDespachador, idComando string) string {
+	return fmt.Sprintf(TopicoComandoRespuesta, idDespachador, idComando)
+}
+
+// ConstruirTopicoComandosDespachador devuelve el filtro de suscripción de una
+// réplica para las respuestas a sus comandos
+func ConstruirTopicoComandosDespachador(idDespachador string) string {
+	return fmt.Sprintf("swctl/despachadores/%s/comandos/#", idDespachador)
 }

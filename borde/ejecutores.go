@@ -23,8 +23,12 @@ type PayloadActuador struct {
 	// Comando es la acción a ejecutar (ej: "encender", "apagar", "ajustar")
 	Comando string `json:"comando"`
 
-	// MarcaTiempo es el momento en que se generó el comando
+	// MarcaTiempo es el momento en que se envió el comando
 	MarcaTiempo time.Time `json:"timestamp"`
+
+	// InstanteEvaluado es cuándo la regla decidió la orden. No cambia en los
+	// reintentos: el actuador puede ignorar una orden que considere vieja.
+	InstanteEvaluado time.Time `json:"instante_evaluado,omitzero"`
 
 	// ReglaID identifica la regla que generó este comando
 	ReglaID string `json:"regla_id"`
@@ -33,9 +37,21 @@ type PayloadActuador struct {
 	// (ej: velocidad, nivel, duración)
 	Parametros map[string]string `json:"parametros,omitempty"`
 
-	// Contexto contiene los valores de las series que dispararon la regla
+	// Contexto contiene el último valor de cada serie de las condiciones
 	Contexto map[string]interface{} `json:"contexto,omitempty"`
+
+	// Evaluado contiene los valores con los que se decidió la regla, uno por
+	// condición (ej: el promedio, y no el último dato).
+	Evaluado []ValorEvaluado `json:"evaluado,omitempty"`
+
+	// Variables contiene los valores capturados por las variables {nombre} de
+	// la regla para el grupo que disparó (ej: {"zona": "zona-norte"}).
+	Variables map[string]string `json:"variables,omitempty"`
 }
+
+// prefijoVariable es el prefijo con que viajan en el contexto de ejecución los
+// valores capturados por las variables {nombre} de las condiciones.
+const prefijoVariable = "_var_"
 
 // --- Funciones para manejo de plantillas ---
 
@@ -131,12 +147,18 @@ var variablesContexto = map[string]bool{
 //   - serie, serie_0, serie_1, ... (segmentos del path de la serie)
 //   - regla_id, regla_nombre
 func ValidarVariablesRequeridas(plantilla string, params map[string]string) error {
+	return ValidarVariablesRequeridasCon(plantilla, params, nil)
+}
+
+// ValidarVariablesRequeridasCon es como ValidarVariablesRequeridas, pero además
+// admite las variables {nombre} que capturan las condiciones de la regla.
+func ValidarVariablesRequeridasCon(plantilla string, params map[string]string, capturadas map[string]bool) error {
 	variables := ExtraerVariables(plantilla)
 	var faltantes []string
 
 	for _, v := range variables {
-		// Ignorar variables de contexto
-		if variablesContexto[v] {
+		// Ignorar variables de contexto y variables capturadas por las condiciones
+		if variablesContexto[v] || capturadas[v] {
 			continue
 		}
 
@@ -158,8 +180,9 @@ func ValidarVariablesRequeridas(plantilla string, params map[string]string) erro
 //
 // Orden de resolución:
 //  1. Variables de params: {nombre} → params["nombre"]
-//  2. Variables de contexto: {serie}, {serie_0}, {regla_id}, etc.
-//  3. Variables no resueltas se reemplazan con string vacío
+//  2. Variables capturadas por las condiciones: {zona} → valor del grupo
+//  3. Variables de contexto: {serie}, {serie_0}, {regla_id}, etc.
+//  4. Variables no resueltas se reemplazan con string vacío
 //
 // Ejemplo:
 //
@@ -168,40 +191,58 @@ func ValidarVariablesRequeridas(plantilla string, params map[string]string) erro
 //	contexto: {"_serie_0": "nodo_03"}
 //	resultado: "actuadores/zona_1/nodo_03/ventilador"
 func ResolverPlantilla(plantilla string, params map[string]string, regla *Regla, contexto map[string]interface{}) string {
+	resultado, _ := resolverPlantilla(plantilla, params, regla, contexto)
+	return resultado
+}
+
+// resolverPlantilla es ResolverPlantilla, y devuelve además las variables que
+// quedaron sin valor.
+func resolverPlantilla(plantilla string, params map[string]string, regla *Regla, contexto map[string]interface{}) (string, []string) {
 	resultado := plantilla
+	// Una variable vacía se deja sin reemplazar: cuenta como sin valor.
+	reemplazar := func(nombre, valor string) {
+		if valor != "" {
+			resultado = strings.ReplaceAll(resultado, "{"+nombre+"}", valor)
+		}
+	}
 
 	// 1. Reemplazar variables de params
 	for clave, valor := range params {
-		placeholder := "{" + clave + "}"
-		resultado = strings.ReplaceAll(resultado, placeholder, valor)
+		reemplazar(clave, valor)
 	}
 
-	// 2. Reemplazar variables de contexto
-	if regla != nil {
-		resultado = strings.ReplaceAll(resultado, "{regla_id}", regla.ID)
-		resultado = strings.ReplaceAll(resultado, "{regla_nombre}", regla.Nombre)
-	}
-
-	// 3. Reemplazar variables de serie desde contexto
-	if contexto != nil {
-		if serie, ok := contexto["_serie"].(string); ok {
-			resultado = strings.ReplaceAll(resultado, "{serie}", serie)
-		}
-
-		// Segmentos de la serie: _serie_0, _serie_1, etc.
-		for i := 0; i <= 5; i++ {
-			clave := fmt.Sprintf("_serie_%d", i)
-			placeholder := fmt.Sprintf("{serie_%d}", i)
-			if valor, ok := contexto[clave].(string); ok {
-				resultado = strings.ReplaceAll(resultado, placeholder, valor)
+	// 2. Reemplazar variables capturadas por las condiciones ({zona} → zona-norte)
+	for clave, valor := range contexto {
+		if nombre, ok := strings.CutPrefix(clave, prefijoVariable); ok {
+			if texto, esTexto := valor.(string); esTexto {
+				reemplazar(nombre, texto)
 			}
 		}
 	}
 
-	// 4. Reemplazar variables no resueltas con string vacío
-	resultado = variableRegex.ReplaceAllString(resultado, "")
+	// 3. Reemplazar variables de contexto
+	if regla != nil {
+		reemplazar("regla_id", regla.ID)
+		reemplazar("regla_nombre", regla.Nombre)
+	}
 
-	return resultado
+	// 4. Reemplazar variables de serie desde contexto
+	if contexto != nil {
+		if serie, ok := contexto["_serie"].(string); ok {
+			reemplazar("serie", serie)
+		}
+
+		// Segmentos de la serie: _serie_0, _serie_1, etc.
+		for i := 0; i <= 5; i++ {
+			nombre := fmt.Sprintf("serie_%d", i)
+			if valor, ok := contexto["_"+nombre].(string); ok {
+				reemplazar(nombre, valor)
+			}
+		}
+	}
+
+	// 5. Reemplazar variables no resueltas con string vacío
+	return variableRegex.ReplaceAllString(resultado, ""), ExtraerVariables(resultado)
 }
 
 // --- Ejecutor genérico ---
@@ -241,7 +282,11 @@ func CrearEjecutorPublicar(cliente middleware.Cliente) EjecutorAccion {
 			ReglaID:     regla.ID,
 			Parametros:  filtrarParametrosInternos(accion.Parametros),
 			Contexto:    filtrarContextoPublico(valores),
+			Variables:   variablesCapturadas(valores),
 		}
+
+		payload.Evaluado, _ = valores["_evaluados"].([]ValorEvaluado)
+		payload.InstanteEvaluado, _ = valores["_timestamp"].(time.Time)
 
 		// Serializar a JSON
 		data, err := json.Marshal(payload)
@@ -250,7 +295,7 @@ func CrearEjecutorPublicar(cliente middleware.Cliente) EjecutorAccion {
 		}
 
 		// Publicar
-		if err := cliente.Publicar(topico, data); err != nil {
+		if err := cliente.Publicar(topico, data, middleware.ConQoS(1)); err != nil {
 			return fmt.Errorf("publicando en '%s': %w", topico, err)
 		}
 		log.Printf("Ejecutor: publicado en '%s' por regla '%s'", topico, regla.ID)
@@ -269,6 +314,22 @@ func filtrarParametrosInternos(params map[string]string) map[string]string {
 	for k, v := range params {
 		if !excluir[k] {
 			resultado[k] = v
+		}
+	}
+	return resultado
+}
+
+// variablesCapturadas extrae del contexto los valores de las variables {nombre}.
+func variablesCapturadas(contexto map[string]interface{}) map[string]string {
+	var resultado map[string]string
+	for clave, valor := range contexto {
+		if nombre, ok := strings.CutPrefix(clave, prefijoVariable); ok {
+			if texto, esTexto := valor.(string); esTexto {
+				if resultado == nil {
+					resultado = make(map[string]string)
+				}
+				resultado[nombre] = texto
+			}
 		}
 	}
 	return resultado

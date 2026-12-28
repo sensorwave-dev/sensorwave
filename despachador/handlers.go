@@ -15,7 +15,19 @@ func responderErrorConsulta(w http.ResponseWriter, err error) {
 		// El cliente abortó; no hace falta (ni suele ser posible) responder.
 		return
 	}
-	tipos.EnviarError(w, http.StatusInternalServerError, err.Error())
+	tipos.EnviarError(w, EstadoHTTPErrorConsulta(err), err.Error())
+}
+
+// EstadoHTTPErrorConsulta clasifica un error de una consulta: 404 si ninguna
+// serie coincide, 400 si es demasiado grande y 500 en otro caso.
+func EstadoHTTPErrorConsulta(err error) int {
+	if errors.Is(err, ErrConsultaDemasiadoGrande) {
+		return http.StatusBadRequest
+	}
+	if errors.Is(err, ErrSerieNoEncontrada) {
+		return http.StatusNotFound
+	}
+	return http.StatusInternalServerError
 }
 
 // FloatNulo es un alias para tipos.FloatNulo para uso en este paquete
@@ -46,13 +58,18 @@ func HandlerListarNodos(gestor *GestorDespachador) http.HandlerFunc {
 	}
 }
 
-// HandlerListarSeries lista series según patrón de búsqueda
-// Query param: ?patron=* (opcional, default: "*")
+// HandlerListarSeries lista series según patrón de búsqueda.
+// Query param: ?patron=<filtro MQTT> (opcional, default: "#"). El patrón debe ir
+// escapado en la URL ('+' y '#' tienen significado propio en una URL).
 func HandlerListarSeries(gestor *GestorDespachador) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		patron := r.URL.Query().Get("patron")
 		if patron == "" {
-			patron = "*"
+			patron = "#"
+		}
+		if err := tipos.ValidarPatron(patron); err != nil {
+			tipos.EnviarError(w, http.StatusBadRequest, err.Error())
+			return
 		}
 
 		series := gestor.ListarSeries(patron)
@@ -94,7 +111,7 @@ func HandlerConsultarRango(gestor *GestorDespachador) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req ConsultaRangoRequest
 		if err := tipos.LeerJSON(r, &req); err != nil {
-			tipos.EnviarError(w, http.StatusBadRequest, err.Error())
+			tipos.EnviarError(w, tipos.EstadoErrorCuerpo(err), err.Error())
 			return
 		}
 
@@ -116,9 +133,11 @@ func HandlerConsultarRango(gestor *GestorDespachador) http.HandlerFunc {
 
 		respuesta := ConsultaRangoResponse{
 			Series:             resultado.Series,
+			Nodos:              resultado.Nodos,
 			Tiempos:            resultado.Tiempos,
 			Valores:            resultado.Valores,
 			NodosNoDisponibles: resultado.NodosNoDisponibles,
+			SeriesIncompletas:  resultado.SeriesIncompletas,
 		}
 
 		tipos.EnviarJSON(w, respuesta)
@@ -132,7 +151,7 @@ func HandlerConsultarUltimo(gestor *GestorDespachador) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req ConsultaUltimoRequest
 		if err := tipos.LeerJSON(r, &req); err != nil {
-			tipos.EnviarError(w, http.StatusBadRequest, err.Error())
+			tipos.EnviarError(w, tipos.EstadoErrorCuerpo(err), err.Error())
 			return
 		}
 
@@ -161,9 +180,11 @@ func HandlerConsultarUltimo(gestor *GestorDespachador) http.HandlerFunc {
 
 		respuesta := ConsultaUltimoResponse{
 			Series:             resultado.Series,
+			Nodos:              resultado.Nodos,
 			Tiempos:            resultado.Tiempos,
 			Valores:            resultado.Valores,
 			NodosNoDisponibles: resultado.NodosNoDisponibles,
+			SeriesIncompletas:  resultado.SeriesIncompletas,
 		}
 
 		tipos.EnviarJSON(w, respuesta)
@@ -177,7 +198,7 @@ func HandlerConsultarAgregacion(gestor *GestorDespachador) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req ConsultaAgregacionRequest
 		if err := tipos.LeerJSON(r, &req); err != nil {
-			tipos.EnviarError(w, http.StatusBadRequest, err.Error())
+			tipos.EnviarError(w, tipos.EstadoErrorCuerpo(err), err.Error())
 			return
 		}
 
@@ -213,11 +234,22 @@ func HandlerConsultarAgregacion(gestor *GestorDespachador) http.HandlerFunc {
 			agregacionesStr[i] = string(a)
 		}
 
+		// NaN (una serie sin datos legibles) no es JSON válido: va como null.
+		valores := make([][]FloatNulo, len(resultado.Valores))
+		for i, fila := range resultado.Valores {
+			valores[i] = make([]FloatNulo, len(fila))
+			for j, valor := range fila {
+				valores[i][j] = FloatNulo(valor)
+			}
+		}
+
 		respuesta := ConsultaAgregacionResponse{
 			Series:             resultado.Series,
+			Nodos:              resultado.Nodos,
 			Agregaciones:       agregacionesStr,
-			Valores:            resultado.Valores,
+			Valores:            valores,
 			NodosNoDisponibles: resultado.NodosNoDisponibles,
+			SeriesIncompletas:  resultado.SeriesIncompletas,
 		}
 
 		tipos.EnviarJSON(w, respuesta)
@@ -231,7 +263,7 @@ func HandlerConsultarAgregacionTemporal(gestor *GestorDespachador) http.HandlerF
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req ConsultaAgregacionTemporalRequest
 		if err := tipos.LeerJSON(r, &req); err != nil {
-			tipos.EnviarError(w, http.StatusBadRequest, err.Error())
+			tipos.EnviarError(w, tipos.EstadoErrorCuerpo(err), err.Error())
 			return
 		}
 
@@ -286,10 +318,12 @@ func HandlerConsultarAgregacionTemporal(gestor *GestorDespachador) http.HandlerF
 
 		respuesta := ConsultaAgregacionTemporalResponse{
 			Series:             resultado.Series,
+			Nodos:              resultado.Nodos,
 			Tiempos:            resultado.Tiempos,
 			Agregaciones:       agregacionesStr,
 			Valores:            valoresFloatNulo,
 			NodosNoDisponibles: resultado.NodosNoDisponibles,
+			SeriesIncompletas:  resultado.SeriesIncompletas,
 		}
 
 		tipos.EnviarJSON(w, respuesta)
@@ -309,6 +343,20 @@ type ReglaResponse struct {
 	NodoID      string            `json:"nodo_id"`
 	Condiciones []tipos.Condicion `json:"condiciones"`
 	Acciones    []tipos.Accion    `json:"acciones"`
+
+	Recuperacion         []tipos.Condicion `json:"recuperacion,omitempty"`
+	LogicaRecuperacion   string            `json:"logica_recuperacion,omitempty"`
+	AccionesRecuperacion []tipos.Accion    `json:"acciones_recuperacion,omitempty"`
+	AccionesSinDatos     []tipos.Accion    `json:"acciones_sin_datos,omitempty"`
+}
+
+func reglaAResponse(r tipos.Regla, nodoID string) ReglaResponse {
+	return ReglaResponse{
+		ID: r.ID, Nombre: r.Nombre, Activa: r.Activa, Logica: r.Logica, NodoID: nodoID,
+		Condiciones: r.Condiciones, Acciones: r.Acciones,
+		Recuperacion: r.Recuperacion, LogicaRecuperacion: r.LogicaRecuperacion,
+		AccionesRecuperacion: r.AccionesRecuperacion, AccionesSinDatos: r.AccionesSinDatos,
+	}
 }
 
 // HandlerListarReglas lista todas las reglas de todos los nodos
@@ -324,15 +372,7 @@ func HandlerListarReglas(gestor *GestorDespachador) http.HandlerFunc {
 		// Convertir a formato de respuesta
 		respuesta := make([]ReglaResponse, len(reglas))
 		for i, reglaInfo := range reglas {
-			respuesta[i] = ReglaResponse{
-				ID:          reglaInfo.ID,
-				Nombre:      reglaInfo.Nombre,
-				Activa:      reglaInfo.Activa,
-				Logica:      reglaInfo.Logica,
-				NodoID:      reglaInfo.NodoID,
-				Condiciones: reglaInfo.Condiciones,
-				Acciones:    reglaInfo.Acciones,
-			}
+			respuesta[i] = reglaAResponse(reglaInfo.Regla, reglaInfo.NodoID)
 		}
 
 		tipos.EnviarJSON(w, respuesta)
@@ -355,15 +395,7 @@ func HandlerObtenerRegla(gestor *GestorDespachador) http.HandlerFunc {
 			return
 		}
 
-		respuesta := ReglaResponse{
-			ID:          regla.ID,
-			Nombre:      regla.Nombre,
-			Activa:      regla.Activa,
-			Logica:      regla.Logica,
-			NodoID:      nodoID,
-			Condiciones: regla.Condiciones,
-			Acciones:    regla.Acciones,
-		}
+		respuesta := reglaAResponse(*regla, nodoID)
 
 		tipos.EnviarJSON(w, respuesta)
 	}
@@ -383,15 +415,7 @@ func HandlerListarReglasPorNodo(gestor *GestorDespachador) http.HandlerFunc {
 
 		respuesta := make([]ReglaResponse, len(reglas))
 		for i, regla := range reglas {
-			respuesta[i] = ReglaResponse{
-				ID:          regla.ID,
-				Nombre:      regla.Nombre,
-				Activa:      regla.Activa,
-				Logica:      regla.Logica,
-				NodoID:      nodoID,
-				Condiciones: regla.Condiciones,
-				Acciones:    regla.Acciones,
-			}
+			respuesta[i] = reglaAResponse(regla, nodoID)
 		}
 
 		tipos.EnviarJSON(w, respuesta)

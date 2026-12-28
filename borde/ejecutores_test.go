@@ -300,6 +300,7 @@ type mockCliente struct {
 type mockMensaje struct {
 	topico  string
 	payload []byte
+	qos     int
 }
 
 func nuevoMockCliente() *mockCliente {
@@ -329,7 +330,13 @@ func (m *mockCliente) Publicar(topico string, mensaje interface{}, opciones ...m
 		data, _ = json.Marshal(v)
 	}
 
-	m.mensajes = append(m.mensajes, mockMensaje{topico: topico, payload: data})
+	var armado middleware.Mensaje
+	for _, opcion := range opciones {
+		if err := opcion(&armado); err != nil {
+			return err
+		}
+	}
+	m.mensajes = append(m.mensajes, mockMensaje{topico: topico, payload: data, qos: armado.QoS})
 	return nil
 }
 
@@ -379,6 +386,9 @@ func TestCrearEjecutorPublicar_Simple(t *testing.T) {
 
 	if mensajes[0].topico != "actuadores/nodo_01/ventilador" {
 		t.Errorf("tópico incorrecto: %s", mensajes[0].topico)
+	}
+	if mensajes[0].qos != 1 {
+		t.Errorf("la orden tiene que ir con QoS 1, para que el broker la confirme; fue con %d", mensajes[0].qos)
 	}
 
 	// Verificar payload

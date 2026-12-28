@@ -1,10 +1,12 @@
 package borde
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -14,28 +16,50 @@ import (
 	pebblemotor "github.com/sensorwave-dev/sensorwave/almacen/pebble"
 	sqlitemotor "github.com/sensorwave-dev/sensorwave/almacen/sqlite"
 	"github.com/sensorwave-dev/sensorwave/compresor"
+	"github.com/sensorwave-dev/sensorwave/middleware"
 	"github.com/sensorwave-dev/sensorwave/tipos"
 )
 
 type GestorBorde struct {
-	nodoID        string            // ID único del nodo borde
-	direccion     string            // dirección pública del nodo (registro / ops)
-	brokerMQTT    string            // Broker MQTT para federación con la nube
-	tags          map[string]string // Metadatos libres del nodo (nombre, ubicación, etc.)
-	db            almacen.Almacen   // Almacenamiento local del nodo
-	cache         *Cache            // Cache en memoria de configuraciones de series
-	coordinadores sync.Map          // Map de coordinadores de series (gestión de compresión)
-	mu            sync.RWMutex      // Mutex para proteger el contador
-	contador      int               // Contador para generar IDs únicos de series
-	motorReglas   *MotorReglas      // Motor de reglas integrado
-	finalizado    chan struct{}     // Canal para señalizar cierre del gestor
-	federacion    *federacionMQTT   // Worker de federación MQTT (nil si no está activo)
-	intervaloS3   time.Duration     // Ciclo de registro, borrados pendientes y migración
-	cierre        sync.Once         // La segunda llamada a Cerrar no cierra canales
-	muIngesta     sync.Mutex        // Protege cerrado frente a Insertar en curso
-	cerrado       bool              // Insertar rechaza datos nuevos
-	enVuelo       sync.WaitGroup    // Insertar que ya pasaron el cierre
-	fondo         sync.WaitGroup    // Coordinadores de compactación y ciclo de S3
+	nodoID          string            // ID único del nodo borde
+	direccion       string            // dirección pública del nodo (registro / ops)
+	brokerMQTT      string            // Broker MQTT para federación con la nube
+	tags            map[string]string // Metadatos libres del nodo (nombre, ubicación, etc.)
+	db              almacen.Almacen   // Almacenamiento local del nodo
+	cache           *Cache            // Cache en memoria de configuraciones de series
+	coordinadores   sync.Map          // Map de coordinadores de series (gestión de compresión)
+	mu              sync.RWMutex      // Mutex para proteger el contador
+	contador        int               // Contador para generar IDs únicos de series
+	motorReglas     *MotorReglas      // Motor de reglas integrado
+	finalizado      chan struct{}     // Canal para señalizar cierre del gestor
+	federacion      *federacionMQTT   // Worker de federación MQTT (nil si no está activo)
+	comandosRemotos bool              // Acepta comandos de administración por el plano de control
+	intervaloS3     time.Duration     // Ciclo de registro, borrados pendientes y migración
+	cierre          sync.Once         // La segunda llamada a Cerrar no cierra canales
+	muIngesta       sync.Mutex        // Protege cerrado frente a Insertar en curso
+	cerrado         bool              // Insertar y las consultas devuelven un error
+	enVuelo         sync.WaitGroup    // Inserciones y consultas en curso
+	fondo           sync.WaitGroup    // Coordinadores de compactación y ciclo de S3
+	muTags          sync.RWMutex      // Protege tags: el ciclo de S3 los lee en segundo plano
+
+	// Almacenamiento local (almacen_local.go): fechas válidas, bloques
+	// parciales y límite de espacio.
+	local           configLocal
+	estadoLocal     estadoLocal
+	muMantenimiento sync.Mutex // Una sola vuelta de mantenimiento a la vez
+
+	// Nube. Solo el ciclo de S3 usa clienteS3: el resto del nodo deja un aviso
+	// en avisoS3 y sigue, para no depender de la red.
+	clienteS3    tipos.ClienteS3       // nil = sin nube
+	configS3     tipos.ConfiguracionS3 // Bucket y credenciales de este nodo
+	contexto     context.Context       // Se cancela al cerrar: corta las operaciones de S3 en curso
+	cancelar     context.CancelFunc    // Cancela contexto
+	limiteS3     time.Duration         // Tiempo máximo de cada operación de S3
+	avisoS3      chan struct{}         // Hay cambios de catálogo o borrados por subir (capacidad 1)
+	esperaAviso  time.Duration         // Cuánto esperar después de un aviso, para juntar varios
+	muCicloS3    sync.Mutex            // Una sola vuelta a la vez; protege los dos campos siguientes
+	bucketListo  bool                  // El bucket ya se verificó
+	ultimaSubida time.Time             // Último intento de subir el catálogo
 }
 
 type errorValidacion struct {
@@ -48,7 +72,11 @@ func (e errorValidacion) Error() string {
 
 var (
 	errSerieNoEncontrada = errors.New("serie no encontrada")
-	errTipoIncompatible  = errors.New("tipo de dato incompatible")
+	// errSinDatos: la serie existe pero no tiene mediciones en lo pedido. No
+	// es una falla del nodo (38): REST responde 404 y la federación, el
+	// código sin_datos.
+	errSinDatos         = errors.New("sin datos")
+	errTipoIncompatible = errors.New("tipo de dato incompatible")
 )
 
 type Cache struct {
@@ -60,8 +88,21 @@ type CoordinadorSerie struct {
 	serie               tipos.Serie   // Configuración de la serie
 	mu                  sync.Mutex    // Mutex para proteger el acceso al coordinador
 	contador            atomic.Int64  // Contador de puntos pendientes de compresión
+	ultimaLlegada       atomic.Int64  // Hora (UnixNano) en que llegó el último punto; 0 = ninguno desde que arrancó el nodo
 	finalizado          chan struct{} // Canal para señalar cierre del hilo
 	notificarCompresion chan struct{} // Canal para notificar necesidad de compresión
+
+	// Espera entre reintentos tras una compactación fallida (56). Protegidos
+	// por mu.
+	fallosCompactacion int
+	reintentarDesde    time.Time
+
+	// muBorrado sincroniza EliminarSerie con las inserciones (52): cada
+	// inserción lo toma para lectura mientras verifica eliminada y escribe el
+	// punto; EliminarSerie lo toma para escritura antes de borrar. eliminada
+	// la protegen muBorrado (inserciones) y mu (compactaciones).
+	muBorrado sync.RWMutex
+	eliminada bool
 }
 
 // incrementarContador incrementa el contador de puntos en ingesta
@@ -88,12 +129,18 @@ func (cs *CoordinadorSerie) decrementarContador(n int) {
 }
 
 // escribirPuntoIngesta persiste un punto en la ingesta de una serie.
-func (me *GestorBorde) escribirPuntoIngesta(serieId int, medicion tipos.Medicion) error {
+// Devuelve false si reemplazó un punto con el mismo tiempo.
+func (me *GestorBorde) escribirPuntoIngesta(serieId int, medicion tipos.Medicion) (bool, error) {
 	datos, err := tipos.SerializarGob(medicion)
 	if err != nil {
-		return fmt.Errorf("error al serializar medición: %v", err)
+		return false, fmt.Errorf("error al serializar medición: %v", err)
 	}
-	return me.db.AgregarPunto(almacen.Punto{SerieID: serieId, Tiempo: medicion.Tiempo, Datos: datos})
+	forzar := me.local.sincronizacion == 0
+	nuevo, err := me.db.AgregarPunto(almacen.Punto{SerieID: serieId, Tiempo: medicion.Tiempo, Datos: datos}, forzar)
+	if err == nil && !forzar {
+		me.estadoLocal.sinForzar.Store(true)
+	}
+	return nuevo, err
 }
 
 // leerPuntosIngesta lee los N puntos más antiguos de la ingesta de una serie.
@@ -116,7 +163,7 @@ func (me *GestorBorde) leerPuntosIngesta(serieId int, n int) ([]tipos.Medicion, 
 		mediciones = append(mediciones, medicion)
 	}
 	if len(ilegibles) > 0 {
-		if err := me.db.CerrarBloque(almacen.Bloque{SerieID: serieId}, ilegibles); err != nil {
+		if _, err := me.db.CerrarBloque(almacen.Bloque{SerieID: serieId}, ilegibles); err != nil {
 			log.Printf("Error borrando ingesta ilegible de la serie %d: %v", serieId, err)
 		}
 	}
@@ -153,6 +200,18 @@ func (me *GestorBorde) leerUltimoPuntoIngesta(serieId int) (tipos.Medicion, bool
 	return medicion, true, nil
 }
 
+// corregirContador iguala el contador de la serie a los puntos que hay en la
+// ingesta. Se llama con cs.mu tomado.
+func (me *GestorBorde) corregirContador(cs *CoordinadorSerie) {
+	puntos, err := me.db.PuntosEnRango(cs.serie.SerieId, math.MinInt64, math.MaxInt64)
+	if err != nil {
+		return
+	}
+	if antes := cs.contador.Swap(int64(len(puntos))); antes != int64(len(puntos)) {
+		log.Printf("Serie '%s': contador de ingesta corregido de %d a %d", cs.serie.Path, antes, len(puntos))
+	}
+}
+
 // contarPuntosIngesta cuenta los puntos en la ingesta de una serie.
 func (me *GestorBorde) contarPuntosIngesta(serieId int) int {
 	puntos, err := me.db.PuntosEnRango(serieId, math.MinInt64, math.MaxInt64)
@@ -169,6 +228,8 @@ func (me *GestorBorde) reconstruirContadoresIngesta() error {
 		count := me.contarPuntosIngesta(cs.serie.SerieId)
 		if count > 0 {
 			cs.contador.Store(int64(count))
+			// La hora de llegada no se guarda: el silencio se cuenta de nuevo.
+			cs.ultimaLlegada.Store(time.Now().UnixNano())
 			// Si hay suficientes puntos, notificar compresión
 			if count >= cs.serie.TamañoBloque {
 				select {
@@ -320,7 +381,70 @@ type Opciones struct {
 	BrokerMQTT  string                 // Broker MQTT para federación con la nube (requerido solo si ConfigS3 != nil)
 	ConfigS3    *tipos.ConfiguracionS3 // nil = modo local sin nube (debe ser explícito si se usa)
 	Tags        map[string]string      // Metadatos libres del nodo (nombre, ubicación, etc.)
-	IntervaloS3 time.Duration          // Ciclo de registro, borrados pendientes y migración. Cero usa 5 minutos.
+	IntervaloS3 time.Duration          // Ciclo de subida: registro del nodo, borrados pendientes y subida de los bloques vencidos. Cero usa 5 minutos.
+
+	// IntervaloMantenimiento es el ciclo que cierra bloques parciales y
+	// controla LimiteAlmacenLocal. Corre siempre, con o sin S3, y no depende
+	// de IntervaloS3: una subida diaria no deja el disco sin control. Cero
+	// usa 5 minutos.
+	IntervaloMantenimiento time.Duration
+
+	// IntervaloSincronizacion es cada cuánto se fuerzan al disco los puntos
+	// nuevos. Cero (por defecto): cada punto, y un corte de luz no pierde
+	// ninguno aceptado. Mayor que cero: Insertar no espera al disco y un corte
+	// de luz puede perder hasta ese intervalo; cuida las tarjetas SD, si es
+	// mayor que la separación entre puntos. No tiene máximo, pero más de un
+	// minuto ahorra poco: el sistema operativo escribe por su cuenta (Linux,
+	// cada unos 30 s), sin que eso sea una garantía. Series, reglas y bloques
+	// se fuerzan siempre. Negativo: error.
+	IntervaloSincronizacion time.Duration
+
+	// CierreBloqueParcial: si una serie lleva más que esto sin recibir datos,
+	// sus puntos sin compactar se cierran en un bloque más chico, que sube al
+	// vencer como los demás. Evita que un sensor detenido deje puntos varados
+	// en el nodo. Mientras el sensor siga enviando, el bloque espera hasta
+	// completar TamañoBloque. Es un valor para todo el nodo, pero el silencio
+	// se mide en cada serie: conviene 2 o 3 veces el intervalo del sensor más
+	// lento. Cero usa 24 horas; un valor negativo lo desactiva.
+	CierreBloqueParcial time.Duration
+
+	// LimiteAlmacenLocal es el máximo de bytes de bloques comprimidos en el
+	// nodo; cero = sin límite. No cuenta la ingesta, los catálogos ni el
+	// espacio que el motor libera recién al compactar: el uso real del disco
+	// es mayor, así que conviene dejar margen (por ejemplo, la mitad del
+	// espacio libre). Al superarlo, primero se suben antes de tiempo los
+	// bloques más viejos de las series que suben (si S3 responde); si no
+	// alcanza, se aplica AlLlenarse. Nunca se tocan los bloques que la
+	// ventana de alguna regla todavía necesita.
+	LimiteAlmacenLocal int64
+
+	// AlLlenarse decide qué pasa si la subida anticipada no alcanza. Por
+	// defecto, DescartarMasViejo.
+	AlLlenarse PoliticaLlenado
+
+	// TiempoMinimoValido: se rechaza una medición anterior a esto. Cero usa
+	// 2020-01-01 UTC, que atrapa 1970 y los tiempos en milisegundos o en
+	// segundos. No puede ser anterior a 1970.
+	TiempoMinimoValido time.Time
+
+	// ToleranciaFuturo: se rechaza una medición posterior a ahora más esto.
+	// Cero usa 10 minutos.
+	ToleranciaFuturo time.Duration
+
+	// PlazoAccion es lo que se espera a que termine cada acción de una regla,
+	// incluida la espera de otras órdenes al mismo destino. Si vence, la acción
+	// falló: la regla sigue con la siguiente y esta se reintenta. Hace falta
+	// subirlo solo si un ejecutor tarda más, por ejemplo uno que espera la
+	// confirmación de una válvula lenta. Cero usa 30 segundos. Negativo, sin
+	// límite: si el ejecutor se cuelga, las acciones siguientes de esa regla
+	// no se ejecutan nunca.
+	PlazoAccion time.Duration
+
+	// AceptarComandosRemotos permite que el despachador cambie series, reglas y
+	// tags de este nodo por el plano de control MQTT (swctl/nodos/{id}/comando).
+	// Apagado por defecto: el broker de control todavía no autentica, y
+	// cualquiera que se conecte a él podría crear reglas que mueven actuadores.
+	AceptarComandosRemotos bool
 }
 
 // abrirMotor abre el almacenamiento indicado en Opciones.
@@ -368,6 +492,11 @@ func Crear(opts Opciones) (*GestorBorde, error) {
 		}
 	}
 
+	local, err := nuevaConfigLocal(opts)
+	if err != nil {
+		return &GestorBorde{}, err
+	}
+
 	// Abrir el motor de almacenamiento. Vacío equivale a Pebble.
 	db, err := abrirMotor(opts)
 	if err != nil {
@@ -380,10 +509,18 @@ func Crear(opts Opciones) (*GestorBorde, error) {
 		direccion:  opts.Direccion,
 		brokerMQTT: opts.BrokerMQTT,
 		tags:       opts.Tags,
-		cache:      &Cache{datos: make(map[string]tipos.Serie)},
-		finalizado: make(chan struct{}),
-		contador:   0,
+
+		comandosRemotos: opts.AceptarComandosRemotos,
+		local:           local,
+		cache:           &Cache{datos: make(map[string]tipos.Serie)},
+		finalizado:      make(chan struct{}),
+		contador:        0,
+
+		limiteS3:    limiteOperacionS3,
+		avisoS3:     make(chan struct{}, 1),
+		esperaAviso: esperaAvisoS3,
 	}
+	gestor.contexto, gestor.cancelar = context.WithCancel(context.Background())
 
 	// Cargar o generar nodoID
 	nodoID, existeNodo, err := db.ObtenerNodoID()
@@ -399,6 +536,10 @@ func Crear(opts Opciones) (*GestorBorde, error) {
 	} else {
 		gestor.nodoID = nodoID
 		log.Printf("NodoID cargado desde DB: %s", gestor.nodoID)
+		// No se cambia: su registro y sus datos en S3 están bajo este nombre.
+		if !esNivelValido(nodoID) {
+			log.Printf("Advertencia: el NodoID %q no cumple las reglas de un nivel de path (letras, números, '_' y '-'): una aplicación que lo use como nivel de sus series no podrá crearlas", nodoID)
+		}
 	}
 
 	// Cargar o actualizar tags del nodo.
@@ -472,9 +613,24 @@ func Crear(opts Opciones) (*GestorBorde, error) {
 	if err != nil {
 		return gestor.abortarCreacion(fmt.Errorf("error al cargar reglas: %v", err))
 	}
+	if err = gestor.motorReglas.cargarEstadoMotor(); err != nil {
+		return gestor.abortarCreacion(fmt.Errorf("error al cargar el estado del motor de reglas: %v", err))
+	}
+	// Restaurar qué grupos de cada regla ya dispararon (series swctl/reglas/...),
+	// para no repetir acciones después de un reinicio.
+	gestor.motorReglas.restaurarDisparos()
+	if opts.PlazoAccion != 0 {
+		gestor.motorReglas.plazo = opts.PlazoAccion
+	}
+
+	// El mantenimiento local corre siempre: cierra bloques parciales y
+	// controla el límite, con o sin S3.
+	gestor.avisarCrecimientoSinLimite()
+	gestor.iniciarMantenimiento()
+	gestor.iniciarSincronizacion()
 
 	// Si quedó un cliente S3, el ciclo registra el nodo, reintenta borrados y migra bloques.
-	if clienteS3 != nil {
+	if gestor.clienteS3 != nil {
 		gestor.intervaloS3 = opts.IntervaloS3
 		if gestor.intervaloS3 <= 0 {
 			gestor.intervaloS3 = 5 * time.Minute
@@ -482,16 +638,17 @@ func Crear(opts Opciones) (*GestorBorde, error) {
 		gestor.iniciarCicloS3()
 	}
 
-	// Iniciar federación MQTT si hay broker configurado (modo conectado con S3)
+	// Iniciar federación MQTT si hay broker configurado (modo conectado con S3).
+	// No espera la conexión: sin Internet el nodo igual tiene que arrancar.
 	if opts.BrokerMQTT != "" {
 		fed, err := gestor.iniciarFederacionMQTT(opts.BrokerMQTT)
 		if err != nil {
 			return gestor.abortarCreacion(fmt.Errorf("error iniciando federación MQTT: %w", err))
 		}
 		gestor.federacion = fed
-		log.Printf("Federación MQTT iniciada: %s", opts.BrokerMQTT)
 	}
 
+	gestor.motorReglas.iniciar()
 	return gestor, nil
 }
 
@@ -501,6 +658,7 @@ func (me *GestorBorde) abortarCreacion(err error) (*GestorBorde, error) {
 	me.cerrado = true
 	me.muIngesta.Unlock()
 	close(me.finalizado)
+	me.cancelar()
 	me.fondo.Wait()
 	if me.federacion != nil {
 		me.federacion.cerrar()
@@ -509,8 +667,6 @@ func (me *GestorBorde) abortarCreacion(err error) (*GestorBorde, error) {
 	return &GestorBorde{}, err
 }
 
-// ActivarFederacionMQTT inicia el plano de control MQTT si aún no está activo.
-// Pensado para pruebas y escenarios donde el nodo ya opera en modo local.
 // DesconectarFederacion cierra la sesión MQTT del borde. El almacenamiento
 // local y el cliente de objetos siguen abiertos.
 func (me *GestorBorde) DesconectarFederacion() {
@@ -521,6 +677,9 @@ func (me *GestorBorde) DesconectarFederacion() {
 	me.federacion = nil
 }
 
+// ActivarFederacionMQTT inicia el plano de control MQTT si aún no está activo.
+// Pensado para pruebas y escenarios donde el nodo ya opera en modo local. A
+// diferencia de Crear, espera la conexión y devuelve un error si no la logra.
 func (me *GestorBorde) ActivarFederacionMQTT(broker string) error {
 	if broker == "" {
 		return fmt.Errorf("broker MQTT vacío")
@@ -532,9 +691,14 @@ func (me *GestorBorde) ActivarFederacionMQTT(broker string) error {
 	if err != nil {
 		return err
 	}
+	select {
+	case <-fed.conectada:
+	case <-time.After(esperaActivarFederacion):
+		fed.cerrar()
+		return fmt.Errorf("no se pudo conectar al broker MQTT %s en %v", broker, esperaActivarFederacion)
+	}
 	me.federacion = fed
 	me.brokerMQTT = broker
-	log.Printf("Federación MQTT iniciada: %s", broker)
 	return nil
 }
 
@@ -543,9 +707,17 @@ func (me *GestorBorde) ObtenerNodoID() string {
 	return me.nodoID
 }
 
-// ObtenerTags retorna los tags del nodo borde
+// ObtenerTags retorna una copia de los tags del nodo borde
 func (me *GestorBorde) ObtenerTags() map[string]string {
-	return me.tags
+	me.muTags.RLock()
+	defer me.muTags.RUnlock()
+	return maps.Clone(me.tags)
+}
+
+func (me *GestorBorde) asignarTags(tags map[string]string) {
+	me.muTags.Lock()
+	defer me.muTags.Unlock()
+	me.tags = maps.Clone(tags)
 }
 
 // ActualizarTags actualiza los tags del nodo y los persiste.
@@ -555,7 +727,7 @@ func (me *GestorBorde) ActualizarTags(tags map[string]string) error {
 		if err := me.db.GuardarTagsNodo(nil); err != nil {
 			return fmt.Errorf("error al eliminar tags: %v", err)
 		}
-		me.tags = nil
+		me.asignarTags(nil)
 		log.Printf("Tags eliminados")
 	} else {
 		tagsBytes, err := tipos.SerializarGob(tags)
@@ -565,11 +737,11 @@ func (me *GestorBorde) ActualizarTags(tags map[string]string) error {
 		if err = me.db.GuardarTagsNodo(tagsBytes); err != nil {
 			return fmt.Errorf("error al guardar tags: %v", err)
 		}
-		me.tags = tags
+		me.asignarTags(tags)
 		log.Printf("Tags actualizados: %v", tags)
 	}
 
-	me.informarCatalogoS3("tags")
+	me.informarCatalogoS3()
 	return nil
 }
 
@@ -620,12 +792,17 @@ func (me *GestorBorde) cargarSeriesExistentes() error {
 // Una segunda llamada no vuelve a cerrar canales.
 func (me *GestorBorde) Cerrar() {
 	me.cierre.Do(func() {
+		// Primero las reglas, que todavía escriben su registro. Espera acotada:
+		// una acción colgada no demora el cierre (20).
+		me.motorReglas.detener()
+
 		me.muIngesta.Lock()
 		me.cerrado = true
 		me.muIngesta.Unlock()
 		me.enVuelo.Wait()
 
 		close(me.finalizado)
+		me.cancelar()
 
 		if me.federacion != nil {
 			me.federacion.cerrar()
@@ -639,12 +816,41 @@ func (me *GestorBorde) Cerrar() {
 			return true
 		})
 
+		me.sincronizarPuntos()
 		me.db.Cerrar()
 	})
 }
 
 // CrearSerie crea una nueva serie si no existe. Si ya existe, no hace nada.
+// El primer nivel "swctl" está reservado para las series del sistema.
 func (me *GestorBorde) CrearSerie(config tipos.Serie) error {
+	if esPathReservado(config.Path) {
+		return errorValidacion{fmt.Sprintf("el prefijo '%s' está reservado para el sistema: %s", middleware.NivelControl, config.Path)}
+	}
+	return me.crearSerie(config)
+}
+
+// crearSerieSistema crea (si no existe) una serie interna bajo swctl/.
+// Solo la usa el propio nodo (por ejemplo, el registro de disparos de reglas).
+func (me *GestorBorde) crearSerieSistema(path string, tipo tipos.TipoDatos) error {
+	if !esPathReservado(path) {
+		return fmt.Errorf("una serie del sistema debe empezar con %s/: %s", middleware.NivelControl, path)
+	}
+	compresion := tipos.DeltaDelta
+	if tipo == tipos.Text {
+		compresion = tipos.Diccionario
+	}
+	return me.crearSerie(tipos.Serie{
+		Path:             path,
+		TipoDatos:        tipo,
+		TamañoBloque:     100,
+		CompresionBytes:  compresion,
+		CompresionBloque: tipos.LZ4,
+		Tags:             map[string]string{"sistema": "true"},
+	})
+}
+
+func (me *GestorBorde) crearSerie(config tipos.Serie) error {
 	// Validar campos obligatorios
 	if config.Path == "" {
 		return errorValidacion{"el path de la serie no puede estar vacío"}
@@ -670,8 +876,8 @@ func (me *GestorBorde) CrearSerie(config tipos.Serie) error {
 
 	// Validar TamañoBloque
 	// se encuentra en el rango de (0, 10000]
-	if config.TamañoBloque <= 0 || config.TamañoBloque > 10000 {
-		return errorValidacion{fmt.Sprintf("el tamaño del bloque debe ubicarse en el rango de(0, 10000], recibido: %d", config.TamañoBloque)}
+	if config.TamañoBloque <= 0 || config.TamañoBloque > tipos.MaxTamañoBloque {
+		return errorValidacion{fmt.Sprintf("el tamaño del bloque debe ubicarse en el rango de(0, %d], recibido: %d", tipos.MaxTamañoBloque, config.TamañoBloque)}
 	}
 
 	// Validar CompresionBloque
@@ -751,7 +957,10 @@ func (me *GestorBorde) CrearSerie(config tipos.Serie) error {
 	me.coordinadores.Store(serieClave, coordinador)
 	me.lanzarCoordinador(coordinador)
 
-	me.informarCatalogoS3("serie nueva")
+	if me.motorReglas != nil {
+		me.motorReglas.avisarSerieNueva(config)
+	}
+	me.informarCatalogoS3()
 	return nil
 }
 
@@ -793,55 +1002,102 @@ func (me *GestorBorde) coordinarCompresion(cs *CoordinadorSerie) {
 // compactarUnBloque lee, comprime y escribe un bloque. Devuelve false si la
 // lectura, la compresión o la escritura fallan.
 func (me *GestorBorde) compactarUnBloque(cs *CoordinadorSerie) bool {
+	return me.compactarBloque(cs, cs.serie.TamañoBloque)
+}
+
+// compactarBloque comprime en un bloque los n puntos más antiguos de la
+// ingesta. Con n menor que TamañoBloque arma un bloque parcial (ver
+// cerrarBloquesParciales).
+func (me *GestorBorde) compactarBloque(cs *CoordinadorSerie, n int) bool {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 
-	puntos, descartados, err := me.leerPuntosIngesta(cs.serie.SerieId, cs.serie.TamañoBloque)
+	// La serie se eliminó mientras esta compactación esperaba (52).
+	if cs.eliminada {
+		return false
+	}
+
+	// Tras un fallo, se espera antes de reintentar (56).
+	if time.Now().Before(cs.reintentarDesde) {
+		return false
+	}
+
+	puntos, descartados, err := me.leerPuntosIngesta(cs.serie.SerieId, n)
 	if descartados > 0 {
 		cs.decrementarContador(descartados)
 	}
-	if err != nil || len(puntos) == 0 {
+	if err != nil {
+		me.falloCompactacion(cs, "leer la ingesta", err)
+		return false
+	}
+	if len(puntos) == 0 {
+		me.corregirContador(cs)
 		return false
 	}
 
 	bloqueComprimido, err := me.comprimirPuntos(puntos, cs.serie)
 	if err != nil {
-		fmt.Printf("Error al comprimir puntos para serie %s: %v\n", cs.serie.Path, err)
+		me.falloCompactacion(cs, "comprimir", err)
 		return false
 	}
 
 	tiempoInicio := puntos[0].Tiempo
 	tiempoFinal := puntos[len(puntos)-1].Tiempo
 	timestamps := extraerTimestamps(puntos)
-	if err = me.db.CerrarBloque(almacen.Bloque{
+	if _, err = me.db.CerrarBloque(almacen.Bloque{
 		SerieID: cs.serie.SerieId,
 		Inicio:  tiempoInicio,
 		Fin:     tiempoFinal,
 		Datos:   bloqueComprimido,
 	}, timestamps); err != nil {
-		fmt.Printf("Error al cerrar bloque para serie %s: %v\n", cs.serie.Path, err)
+		me.falloCompactacion(cs, "cerrar el bloque", err)
 		return false
 	}
+	cs.fallosCompactacion = 0
+	cs.reintentarDesde = time.Time{}
 
-	fmt.Println("Almacenando bloque para serie:", cs.serie.Path,
-		"Tiempo inicio:", tiempoInicio,
-		"Tiempo final:", tiempoFinal,
-		"Mediciones:", len(puntos),
-		"Tamaño comprimido:", len(bloqueComprimido))
+	log.Printf("Bloque almacenado: serie %s, %d mediciones (%d–%d), %d bytes comprimidos",
+		cs.serie.Path, len(puntos), tiempoInicio, tiempoFinal, len(bloqueComprimido))
 
 	cs.decrementarContador(len(puntos))
+	// Si había menos puntos que los pedidos, el contador estaba por encima de
+	// lo real (por ejemplo, dos inserciones simultáneas con el mismo tiempo):
+	// se recalcula (45).
+	if len(puntos)+descartados < n {
+		me.corregirContador(cs)
+	}
 	return true
 }
 
 // Insertar agrega un nuevo dato a la serie especificada
+//
+// Las reglas que usan la serie se evalúan después, en segundo plano: cuando
+// Insertar vuelve, sus acciones todavía pueden no haberse ejecutado.
 func (me *GestorBorde) Insertar(path string, tiempo int64, dato any) error {
+	return me.insertarMedicion(path, tiempo, dato, true)
+}
+
+var errNodoCerrado = errors.New("el nodo está cerrado")
+
+// entrar anota una operación en curso, para que Cerrar no cierre la base
+// mientras la usa. Si no devuelve un error, hay que llamar a enVuelo.Done.
+func (me *GestorBorde) entrar() error {
 	me.muIngesta.Lock()
+	defer me.muIngesta.Unlock()
 	if me.cerrado {
-		me.muIngesta.Unlock()
-		return fmt.Errorf("el nodo está cerrado")
+		return errNodoCerrado
 	}
 	me.enVuelo.Add(1)
-	me.muIngesta.Unlock()
+	return nil
+}
+
+// insertarMedicion escribe un punto. Con evaluarReglas=false no marca reglas:
+// lo usa el propio motor para escribir sus series del sistema, para que una
+// regla sobre ellas no se dispare a sí misma en un ciclo sin pausa.
+func (me *GestorBorde) insertarMedicion(path string, tiempo int64, dato any, evaluarReglas bool) error {
+	if err := me.entrar(); err != nil {
+		return err
+	}
 	defer me.enVuelo.Done()
 
 	csInterface, ok := me.coordinadores.Load(path)
@@ -856,30 +1112,55 @@ func (me *GestorBorde) Insertar(path string, tiempo int64, dato any) error {
 			errTipoIncompatible, cs.serie.TipoDatos, dato)
 	}
 
+	// Fechas imposibles (53) y límite local con RechazarNuevos.
+	if err := me.validarMedicion(path, tiempo); err != nil {
+		return err
+	}
+
 	// Crear la medición con tiempo y valor
 	medicion := tipos.Medicion{
 		Tiempo: tiempo,
 		Valor:  dato,
 	}
 
-	// 1. Escribir a ingesta (persistencia inmediata)
-	if err := me.escribirPuntoIngesta(cs.serie.SerieId, medicion); err != nil {
+	// 1. Escribir a ingesta (persistencia inmediata). Bajo muBorrado: un
+	// EliminarSerie simultáneo espera esta escritura, o esta inserción ve la
+	// serie eliminada y no deja un punto huérfano (52).
+	cs.muBorrado.RLock()
+	if cs.eliminada {
+		cs.muBorrado.RUnlock()
+		return fmt.Errorf("%w: %s", errSerieNoEncontrada, path)
+	}
+	nuevo, err := me.escribirPuntoIngesta(cs.serie.SerieId, medicion)
+	cs.muBorrado.RUnlock()
+	if err != nil {
 		return fmt.Errorf("error al escribir punto a ingesta: %v", err)
 	}
 
-	// 2. Incrementar contador
-	contador := cs.incrementarContador()
+	// Cualquier punto aceptado muestra que el sensor sigue enviando, también si
+	// llega atrasado o reemplaza a otro. Va antes que el contador: quien vea el
+	// punto pendiente ya ve su llegada (ver cerrarBloquesParciales).
+	cs.ultimaLlegada.Store(time.Now().UnixNano())
+
+	// 2. Incrementar contador, salvo que el punto reemplace a otro con el
+	// mismo tiempo (45).
+	contador := int(cs.contador.Load())
+	if nuevo {
+		contador = cs.incrementarContador()
+	}
 
 	// 3. Si contador >= TamañoBloque, notificar para comprimir
-	if contador >= cs.serie.TamañoBloque {
+	if nuevo && contador >= cs.serie.TamañoBloque {
 		select {
 		case cs.notificarCompresion <- struct{}{}:
 		default: // ya hay notificación pendiente
 		}
 	}
 
-	// 4. Evaluar reglas
-	me.motorReglas.evaluarReglas(time.Unix(0, tiempo))
+	// 4. Marcar las reglas que usan la serie; se evalúan fuera de Insertar
+	if evaluarReglas {
+		me.motorReglas.marcarSerie(path)
+	}
 
 	return nil
 }
@@ -901,6 +1182,12 @@ func (me *GestorBorde) ActualizarRegla(regla *Regla) error {
 	return me.motorReglas.ActualizarRegla(regla)
 }
 
+// ActualizarDefinicionRegla reemplaza la definición de una regla existente y
+// conserva si está activa (ver MotorReglas.ActualizarDefinicionRegla).
+func (me *GestorBorde) ActualizarDefinicionRegla(regla *Regla) error {
+	return me.motorReglas.ActualizarDefinicionRegla(regla)
+}
+
 func (me *GestorBorde) HabilitarRegla(id string, habilitada bool) error {
 	return me.motorReglas.HabilitarRegla(id, habilitada)
 }
@@ -918,8 +1205,16 @@ func (me *GestorBorde) ObtenerRegla(id string) (*Regla, error) {
 	return me.motorReglas.ObtenerRegla(id)
 }
 
-func (me *GestorBorde) HabilitarMotorReglas(habilitado bool) {
-	me.motorReglas.Habilitar(habilitado)
+// AdvertenciasRegla devuelve los motivos por los que alguna condición de la
+// regla no puede cumplirse por ahora (por ejemplo, una serie que no existe).
+func (me *GestorBorde) AdvertenciasRegla(regla *Regla) []string {
+	return me.motorReglas.AdvertenciasRegla(regla)
+}
+
+// HabilitarMotorReglas enciende o apaga el motor completo y conserva el estado
+// al reiniciar (ver MotorReglas.Habilitar).
+func (me *GestorBorde) HabilitarMotorReglas(habilitado bool) error {
+	return me.motorReglas.Habilitar(habilitado)
 }
 
 // ObtenerEstadoMotorReglas devuelve el estado actual del motor de reglas
@@ -929,43 +1224,60 @@ func (me *GestorBorde) ObtenerEstadoMotorReglas() EstadoMotorReglas {
 
 // EliminarSerie elimina una serie y todos sus datos asociados.
 // Elimina: metadatos, bloques de datos locales y cache.
-// Si S3 está configurado, registra la eliminación pendiente, sube el catálogo
-// y procesa el borrado en el acto. La eliminación local siempre se completa;
-// si S3 falla, el ciclo de IntervaloS3 reintenta.
+// Si S3 está configurado, registra la eliminación pendiente y avisa al ciclo de
+// S3, que sube el catálogo y borra los objetos en segundo plano. Si S3 falla,
+// el ciclo reintenta en cada IntervaloS3.
+//
+// No la impide que una regla use la serie. Si alguna deja de funcionar, se
+// registra un aviso; no se envía ninguna orden al actuador.
 func (me *GestorBorde) EliminarSerie(path string) error {
+	_, err := me.eliminarSerieConAvisos(path)
+	return err
+}
+
+// eliminarSerieConAvisos es EliminarSerie, y devuelve además los avisos.
+func (me *GestorBorde) eliminarSerieConAvisos(path string) ([]string, error) {
 	// Verificar que la serie existe
 	me.cache.mu.RLock()
 	serie, existe := me.cache.datos[path]
 	me.cache.mu.RUnlock()
 
 	if !existe {
-		return fmt.Errorf("serie no encontrada: %s", path)
+		return nil, fmt.Errorf("%w: %s", errSerieNoEncontrada, path)
 	}
 
 	serieId := serie.SerieId
+	disparadas := me.motorReglas.disparadasCon(path)
 
 	// 1. Si S3 está configurado, guardar eliminación pendiente ANTES de eliminar localmente
 	// Esto garantiza que si el sistema falla, la eliminación de S3 se reintentará
-	if clienteS3 != nil {
+	if me.clienteS3 != nil {
 		if err := me.guardarEliminacionPendiente(serieId, path); err != nil {
 			log.Printf("Advertencia: error guardando eliminación pendiente: %v", err)
 			// Continuamos con la eliminación local de todas formas
 		}
 	}
 
-	// 2. Cerrar el coordinador y su goroutine
-	if csInterface, ok := me.coordinadores.Load(path); ok {
-		cs := csInterface.(*CoordinadorSerie)
-
-		// Señalar al goroutine que termine
-		close(cs.finalizado)
-
-		// Eliminar del mapa de coordinadores
-		me.coordinadores.Delete(path)
+	// 2. Sacar el coordinador del mapa en un solo paso: si dos borrados
+	// llegan a la vez, solo uno sigue (52).
+	csInterface, ok := me.coordinadores.LoadAndDelete(path)
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", errSerieNoEncontrada, path)
 	}
+	cs := csInterface.(*CoordinadorSerie)
+
+	// 3. Esperar las inserciones en vuelo y marcar la serie: las que lleguen
+	// después responden «serie no encontrada».
+	cs.muBorrado.Lock()
+	defer cs.muBorrado.Unlock()
+	// 4. Esperar la compactación en curso; las siguientes ven la marca.
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	cs.eliminada = true
+	close(cs.finalizado)
 
 	if err := me.db.BorrarSerie(path, serieId); err != nil {
-		return fmt.Errorf("error al eliminar serie: %v", err)
+		return nil, fmt.Errorf("error al eliminar serie: %v", err)
 	}
 
 	// 5. Eliminar del cache
@@ -975,10 +1287,9 @@ func (me *GestorBorde) EliminarSerie(path string) error {
 
 	log.Printf("Serie eliminada localmente: %s (ID: %d)", path, serieId)
 
-	me.informarCatalogoS3("eliminación de serie")
-	if err := me.procesarEliminacionesPendientes(); err != nil {
-		log.Printf("Advertencia: error eliminando serie de S3: %v", err)
-	}
-
-	return nil
+	avisos := registrarAvisos(me.motorReglas.avisosSerieEliminada(path, disparadas))
+	me.motorReglas.olvidarSerie(path)
+	me.motorReglas.marcarSerie(path) // sus grupos quedan en reposo
+	me.informarCatalogoS3()
+	return avisos, nil
 }

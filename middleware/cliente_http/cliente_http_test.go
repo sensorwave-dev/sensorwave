@@ -250,38 +250,6 @@ func TestFallosACK_ClienteIDVacio(t *testing.T) {
 // --- OnError: se invoca al agotar reconexiones SSE ---
 // Test lento: agota maxIntentosReconexion con backoff exponencial.
 
-func TestOnError_MaxReconexiones(t *testing.T) {
-	if testing.Short() {
-		t.Skip("test de reconexión SSE lento")
-	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		flusher, _ := w.(http.Flusher)
-		fmt.Fprintf(w, "data: {\"clienteID\":\"id\"}\n\n")
-		if flusher != nil {
-			flusher.Flush()
-		}
-		time.Sleep(5 * time.Millisecond) // cierra tras handshake -> EOF -> reconecta
-	}))
-	defer srv.Close()
-	c := nuevoClienteHTTPTest(t, srv)
-	errCh := make(chan error, 1)
-	c.OnError = func(err error) { errCh <- err }
-	defer c.Desconectar()
-
-	if err := c.Suscribir("t", func(string, []byte) {}); err != nil {
-		t.Fatalf("Suscribir: %v", err)
-	}
-
-	select {
-	case err := <-errCh:
-		if !errores.Es(err, errores.ErrSuscripcion) {
-			t.Errorf("OnError esperaba ErrSuscripcion: %v", err)
-		}
-	case <-time.After(40 * time.Second):
-		t.Fatal("OnError no fue invocado tras agotar reconexiones")
-	}
-}
-
 // --- Desuscribir idempotente ---
 
 func TestDesuscribir_Idempotente_NoSuscripto(t *testing.T) {

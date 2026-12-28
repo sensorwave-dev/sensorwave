@@ -37,9 +37,11 @@ type ConsultaRangoRequest struct {
 // ConsultaRangoResponse respuesta de consulta por rango
 type ConsultaRangoResponse struct {
 	Series             []string        `json:"series"`
+	Nodos              []string        `json:"nodos"` // Nodo de cada serie, en el mismo orden
 	Tiempos            []int64         `json:"tiempos"`
 	Valores            [][]interface{} `json:"valores"`
 	NodosNoDisponibles []string        `json:"nodos_no_disponibles,omitempty"`
+	SeriesIncompletas  []string        `json:"series_incompletas,omitempty"`
 }
 
 // ConsultaUltimoRequest solicitud de consulta de último punto
@@ -52,9 +54,11 @@ type ConsultaUltimoRequest struct {
 // ConsultaUltimoResponse respuesta de consulta de último punto
 type ConsultaUltimoResponse struct {
 	Series             []string      `json:"series"`
+	Nodos              []string      `json:"nodos"` // Nodo de cada serie, en el mismo orden
 	Tiempos            []int64       `json:"tiempos"`
 	Valores            []interface{} `json:"valores"`
 	NodosNoDisponibles []string      `json:"nodos_no_disponibles,omitempty"`
+	SeriesIncompletas  []string      `json:"series_incompletas,omitempty"`
 }
 
 // ConsultaAgregacionRequest solicitud de consulta de agregación
@@ -67,10 +71,12 @@ type ConsultaAgregacionRequest struct {
 
 // ConsultaAgregacionResponse respuesta de consulta de agregación
 type ConsultaAgregacionResponse struct {
-	Series             []string    `json:"series"`
-	Agregaciones       []string    `json:"agregaciones"`
-	Valores            [][]float64 `json:"valores"` // [agregacion][serie]
-	NodosNoDisponibles []string    `json:"nodos_no_disponibles,omitempty"`
+	Series             []string      `json:"series"`
+	Nodos              []string      `json:"nodos"` // Nodo de cada serie, en el mismo orden
+	Agregaciones       []string      `json:"agregaciones"`
+	Valores            [][]FloatNulo `json:"valores"` // [agregacion][serie], null = sin datos
+	NodosNoDisponibles []string      `json:"nodos_no_disponibles,omitempty"`
+	SeriesIncompletas  []string      `json:"series_incompletas,omitempty"`
 }
 
 // ConsultaAgregacionTemporalRequest solicitud de consulta de agregación temporal
@@ -85,8 +91,10 @@ type ConsultaAgregacionTemporalRequest struct {
 // ConsultaAgregacionTemporalResponse respuesta de consulta de agregación temporal
 type ConsultaAgregacionTemporalResponse struct {
 	Series             []string        `json:"series"`
+	Nodos              []string        `json:"nodos"` // Nodo de cada serie, en el mismo orden
 	Tiempos            []int64         `json:"tiempos"`
 	Agregaciones       []string        `json:"agregaciones"`
 	Valores            [][][]FloatNulo `json:"valores"` // [agregacion][bucket][serie]
 	NodosNoDisponibles []string        `json:"nodos_no_disponibles,omitempty"`
+	SeriesIncompletas  []string        `json:"series_incompletas,omitempty"`
 }

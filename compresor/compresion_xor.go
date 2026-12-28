@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+
+	"github.com/sensorwave-dev/sensorwave/tipos"
 )
 
 // CompresorXor implementa compresión XOR (Gorilla) para valores float64
@@ -209,6 +211,9 @@ func (c *CompresorXor) Descomprimir(datos []byte) ([]float64, error) {
 	if numValores == 0 {
 		return []float64{}, nil
 	}
+	if numValores > tipos.MaxTamañoBloque {
+		return nil, corrupto("el bloque declara %d valores (máximo %d)", numValores, tipos.MaxTamañoBloque)
+	}
 
 	// Leer el primer valor (64 bits sin comprimir)
 	primerValor, err := reader.leerBits(64)
@@ -262,6 +267,11 @@ func (c *CompresorXor) Descomprimir(datos []byte) ([]float64, error) {
 				return nil, fmt.Errorf("error leyendo meaningful bits: %v", err)
 			}
 			bitsSignificativos++
+			// Con datos corruptos la suma puede pasar de 64 y el
+			// desplazamiento quedaba negativo: pánico (falencia 41).
+			if int(leadingZeros)+int(bitsSignificativos) > 64 {
+				return nil, corrupto("%d ceros iniciales y %d bits significativos", leadingZeros, bitsSignificativos)
+			}
 
 			valorSignificativo, err := reader.leerBits(int(bitsSignificativos))
 			if err != nil {

@@ -1,10 +1,48 @@
 package compresor
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/sensorwave-dev/sensorwave/tipos"
 )
+
+// ErrBloqueCorrupto indica que un bloque no se pudo descomprimir porque sus
+// datos son inválidos (corrupción en Pebble o en S3, o un objeto manipulado).
+var ErrBloqueCorrupto = errors.New("bloque corrupto")
+
+// corrupto arma un error que envuelve ErrBloqueCorrupto.
+func corrupto(formato string, args ...any) error {
+	return fmt.Errorf("%w: %s", ErrBloqueCorrupto, fmt.Sprintf(formato, args...))
+}
+
+// comoCorrupto agrega ErrBloqueCorrupto a un error de lectura que todavía no lo
+// envuelve, por ejemplo una suma que no coincide en LZ4, ZSTD, Snappy o Gzip.
+func comoCorrupto(paso string, err error) error {
+	if errors.Is(err, ErrBloqueCorrupto) {
+		return fmt.Errorf("%s: %w", paso, err)
+	}
+	return fmt.Errorf("%w: %s: %w", ErrBloqueCorrupto, paso, err)
+}
+
+// Tamaño máximo de un bloque descomprimido (nivel 2), según el tipo de datos.
+// Se calculan a partir del peor bloque válido (tipos.MaxTamañoBloque puntos),
+// así que ningún bloque legítimo se rechaza:
+//   - numéricos y booleanos: tiempos (≤ 9 B por punto + 16) y valores (≤ 9 B
+//     por punto) suman ~200 KB; se deja un margen amplio;
+//   - texto: hasta 65.535 B por valor (más 2 de longitud), ~656 MB; el límite
+//     solo frena bloques manipulados de varios GiB.
+const (
+	maxBloqueNumerico = 4 << 20
+	maxBloqueTexto    = 1 << 30
+)
+
+func maxBloqueDescomprimido(tipoDatos tipos.TipoDatos) int {
+	if tipoDatos == tipos.Text {
+		return maxBloqueTexto
+	}
+	return maxBloqueNumerico
+}
 
 // DescomprimirBloqueSerie descomprime un bloque de datos de serie temporal.
 // Esta función es usada tanto por el borde como por el despachador para lectura de datos.
@@ -17,32 +55,42 @@ import (
 //
 // Retorna:
 //   - []tipos.Medicion: slice de mediciones descomprimidas
-//   - error: error si falla la descompresión
+//   - error: error si falla la descompresión; envuelve ErrBloqueCorrupto si
+//     los datos son inválidos
+//
+// Un bloque corrupto nunca aborta el proceso (falencias 40 y 41): cada
+// descompresor valida longitudes y cantidades antes de reservar memoria, y un
+// pánico que quedara se convierte en error.
 func DescomprimirBloqueSerie(datosComprimidos []byte, tipoDatos tipos.TipoDatos,
-	compresionBytes tipos.TipoCompresion, compresionBloque tipos.TipoCompresionBloque) ([]tipos.Medicion, error) {
+	compresionBytes tipos.TipoCompresion, compresionBloque tipos.TipoCompresionBloque) (mediciones []tipos.Medicion, err error) {
+
+	defer func() {
+		if r := recover(); r != nil {
+			mediciones = nil
+			err = corrupto("pánico al descomprimir: %v", r)
+		}
+	}()
 
 	// NIVEL 2: Descompresión de bloque
 	compresorBloque := ObtenerCompresorBloque(compresionBloque)
-	bloqueDescomprimido, err := compresorBloque.Descomprimir(datosComprimidos)
+	bloqueDescomprimido, err := compresorBloque.Descomprimir(datosComprimidos, maxBloqueDescomprimido(tipoDatos))
 	if err != nil {
-		return nil, fmt.Errorf("error en descompresión de bloque: %v", err)
+		return nil, comoCorrupto("error en descompresión de bloque", err)
 	}
 
 	// NIVEL 1: Separar datos de tiempos y valores
 	tiemposComprimidos, valoresComprimidos, err := SepararDatos(bloqueDescomprimido)
 	if err != nil {
-		return nil, fmt.Errorf("error al separar datos: %v", err)
+		return nil, comoCorrupto("error al separar datos", err)
 	}
 
 	// Descomprimir tiempos usando DeltaDelta (siempre)
 	tiempos, err := DescompresionDeltaDeltaTiempo(tiemposComprimidos)
 	if err != nil {
-		return nil, fmt.Errorf("error al descomprimir tiempos: %v", err)
+		return nil, comoCorrupto("error al descomprimir tiempos", err)
 	}
 
 	// Descomprimir valores según el tipo de datos de la serie
-	var mediciones []tipos.Medicion
-
 	switch tipoDatos {
 	case tipos.Integer:
 		mediciones, err = descomprimirValoresInteger(tiempos, valoresComprimidos, compresionBytes)
@@ -59,12 +107,20 @@ func DescomprimirBloqueSerie(datosComprimidos []byte, tipoDatos tipos.TipoDatos,
 	if err != nil {
 		return nil, err
 	}
+	return mediciones, nil
+}
 
-	// Verificar que tengamos el mismo número de tiempos y valores
-	if len(tiempos) != len(mediciones) {
-		return nil, fmt.Errorf("número de tiempos (%d) y valores (%d) no coinciden", len(tiempos), len(mediciones))
+// emparejar arma las mediciones. Antes se indexaba valores[i] por cada
+// tiempo sin comparar las longitudes: un bloque con menos valores que tiempos
+// provocaba un pánico (falencia 41).
+func emparejar[T any](tiempos []int64, valores []T) ([]tipos.Medicion, error) {
+	if len(tiempos) != len(valores) {
+		return nil, corrupto("%d tiempos y %d valores", len(tiempos), len(valores))
 	}
-
+	mediciones := make([]tipos.Medicion, len(tiempos))
+	for i := range tiempos {
+		mediciones[i] = tipos.Medicion{Tiempo: tiempos[i], Valor: valores[i]}
+	}
 	return mediciones, nil
 }
 
@@ -91,14 +147,10 @@ func descomprimirValoresInteger(tiempos []int64, valoresComprimidos []byte, comp
 	}
 
 	if err != nil {
-		return nil, fmt.Errorf("error al descomprimir valores enteros (%s): %v", compresionBytes, err)
+		return nil, comoCorrupto(fmt.Sprintf("error al descomprimir valores enteros (%s)", compresionBytes), err)
 	}
 
-	mediciones := make([]tipos.Medicion, len(tiempos))
-	for i := range tiempos {
-		mediciones[i] = tipos.Medicion{Tiempo: tiempos[i], Valor: valores[i]}
-	}
-	return mediciones, nil
+	return emparejar(tiempos, valores)
 }
 
 // descomprimirValoresReal descomprime valores de tipo Real (float64)
@@ -124,14 +176,10 @@ func descomprimirValoresReal(tiempos []int64, valoresComprimidos []byte, compres
 	}
 
 	if err != nil {
-		return nil, fmt.Errorf("error al descomprimir valores reales (%s): %v", compresionBytes, err)
+		return nil, comoCorrupto(fmt.Sprintf("error al descomprimir valores reales (%s)", compresionBytes), err)
 	}
 
-	mediciones := make([]tipos.Medicion, len(tiempos))
-	for i := range tiempos {
-		mediciones[i] = tipos.Medicion{Tiempo: tiempos[i], Valor: valores[i]}
-	}
-	return mediciones, nil
+	return emparejar(tiempos, valores)
 }
 
 // descomprimirValoresBoolean descomprime valores de tipo Boolean
@@ -151,14 +199,10 @@ func descomprimirValoresBoolean(tiempos []int64, valoresComprimidos []byte, comp
 	}
 
 	if err != nil {
-		return nil, fmt.Errorf("error al descomprimir valores booleanos (%s): %v", compresionBytes, err)
+		return nil, comoCorrupto(fmt.Sprintf("error al descomprimir valores booleanos (%s)", compresionBytes), err)
 	}
 
-	mediciones := make([]tipos.Medicion, len(tiempos))
-	for i := range tiempos {
-		mediciones[i] = tipos.Medicion{Tiempo: tiempos[i], Valor: valores[i]}
-	}
-	return mediciones, nil
+	return emparejar(tiempos, valores)
 }
 
 // descomprimirValoresText descomprime valores de tipo Text (string)
@@ -181,12 +225,8 @@ func descomprimirValoresText(tiempos []int64, valoresComprimidos []byte, compres
 	}
 
 	if err != nil {
-		return nil, fmt.Errorf("error al descomprimir valores texto (%s): %v", compresionBytes, err)
+		return nil, comoCorrupto(fmt.Sprintf("error al descomprimir valores texto (%s)", compresionBytes), err)
 	}
 
-	mediciones := make([]tipos.Medicion, len(tiempos))
-	for i := range tiempos {
-		mediciones[i] = tipos.Medicion{Tiempo: tiempos[i], Valor: valores[i]}
-	}
-	return mediciones, nil
+	return emparejar(tiempos, valores)
 }

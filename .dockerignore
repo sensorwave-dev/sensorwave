@@ -1,0 +1,10 @@
+# Contexto de las imágenes de benchmarks/ (sensorwave-tsbs, despachador_fly).
+.git
+**/crudos
+**/salida
+**/_estado
+**/entradas
+**/bin
+**/__pycache__
+**/entradas_humo
+**/credenciales.env

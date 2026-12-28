@@ -5,10 +5,9 @@ package borde
 
 import (
 	"fmt"
+	"log"
 	"math"
 	"sort"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/sensorwave-dev/sensorwave/almacen"
@@ -19,13 +18,18 @@ import (
 // y retorna los resultados en formato tabular.
 // El parámetro path puede ser:
 //   - Path exacto: "sensor_01/temperatura"
-//   - Patrón con wildcard: "sensor_*/temperatura", "*/temperatura" o "sensor_1/*"
+//   - Patrón con comodines MQTT: "+/temperatura", "sensor_1/#" o "+/{zona}/temperatura"
 //
 // El resultado es una matriz donde:
 //   - Cada columna representa una serie (ordenadas alfabéticamente por path)
 //   - Cada fila representa un timestamp único (ordenados ascendente)
 //   - Los valores faltantes se representan como nil
 func (me *GestorBorde) ConsultarRango(path string, tiempoInicio, tiempoFin time.Time) (tipos.ResultadoConsultaRango, error) {
+	if err := me.entrar(); err != nil {
+		return tipos.ResultadoConsultaRango{}, err
+	}
+	defer me.enVuelo.Done()
+
 	// Resolver series (path exacto o patrón wildcard)
 	series, err := me.resolverSeries(path)
 	if err != nil {
@@ -112,69 +116,83 @@ func construirResultadoTabular(medicionesPorSerie map[string]map[int64]interface
 	}
 }
 
-// consultarRangoSerie consulta mediciones de una serie específica dentro de un rango de tiempo
+// consultarRangoSerie devuelve las mediciones de una serie en el rango, una
+// por tiempo y ordenadas.
+//
+// Los bloques y la ingesta se leen bajo cs.mu, el mismo lock que toma la
+// compactación: la consulta ve el estado de antes o el de después de una
+// compactación, nunca uno en el que los puntos ya salieron de la ingesta y el
+// bloque todavía no se leyó (51). Se descomprime después de soltarlo.
+//
+// Si un tiempo está en varios bloques (un dato atrasado o reenviado), vale el
+// de mayor secuencia, que es el escrito último; la ingesta, todavía más nueva,
+// gana sobre todos (N20).
 func (me *GestorBorde) consultarRangoSerie(serie tipos.Serie, tiempoInicio, tiempoFin time.Time) ([]tipos.Medicion, error) {
-	// Convertir los tiempos a Unix timestamp (en nanosegundos)
-	tiempoInicioUnix := tiempoInicio.UnixNano()
-	tiempoFinUnix := tiempoFin.UnixNano()
+	desde := tiempoInicio.UnixNano()
+	hasta := tiempoFin.UnixNano()
 
-	var resultados []tipos.Medicion
-
-	iter, err := me.db.BloquesEnRango(serie.SerieId, tiempoInicioUnix, tiempoFinUnix)
-	if err != nil {
-		return nil, fmt.Errorf("error al crear iterador: %v", err)
-	}
-	defer iter.Close()
-
-	for iter.Siguiente() {
-		bloque := iter.Bloque()
-		if bloque.Fin < tiempoInicioUnix || bloque.Inicio > tiempoFinUnix {
-			continue
-		}
-
-		mediciones, err := me.descomprimirBloque(bloque.Datos, serie)
+	var bloques []almacen.Bloque
+	var ingesta []tipos.Medicion
+	leer := func() error {
+		iter, err := me.db.BloquesEnRango(serie.SerieId, desde, hasta)
 		if err != nil {
-			fmt.Printf("Error al descomprimir bloque: %v\n", err)
-			continue
+			return fmt.Errorf("error al crear iterador: %v", err)
 		}
-
-		for _, medicion := range mediciones {
-			if medicion.Tiempo >= tiempoInicioUnix && medicion.Tiempo <= tiempoFinUnix {
-				resultados = append(resultados, medicion)
-			}
+		defer iter.Close()
+		for iter.Siguiente() {
+			bloques = append(bloques, iter.Bloque())
 		}
+		if err := iter.Error(); err != nil {
+			return fmt.Errorf("error al iterar sobre datos: %v", err)
+		}
+		ingesta, err = me.leerPuntosIngestaEnRango(serie.SerieId, desde, hasta)
+		return err
 	}
-
-	if err := iter.Error(); err != nil {
-		return nil, fmt.Errorf("error al iterar sobre datos: %v", err)
-	}
-
-	// Obtener datos del WAL (puntos no comprimidos aún) si existe
+	var err error
 	if csInterface, ok := me.coordinadores.Load(serie.Path); ok {
 		cs := csInterface.(*CoordinadorSerie)
 		cs.mu.Lock()
-
-		// Leer puntos de ingesta para esta serie en el rango temporal consultado
-		puntosWAL, err := me.leerPuntosIngestaEnRango(serie.SerieId, tiempoInicioUnix, tiempoFinUnix)
-		if err == nil {
-			// Filtrar defensivo por rango
-			for _, medicion := range puntosWAL {
-				if medicion.Tiempo >= tiempoInicioUnix && medicion.Tiempo <= tiempoFinUnix {
-					resultados = append(resultados, medicion)
-				}
-			}
-		}
-
+		err = leer()
 		cs.mu.Unlock()
+	} else {
+		err = leer()
+	}
+	if err != nil {
+		return nil, err
 	}
 
+	sort.SliceStable(bloques, func(i, j int) bool { return bloques[i].Seq < bloques[j].Seq })
+	valores := make(map[int64]any)
+	for _, bloque := range bloques {
+		mediciones, err := me.descomprimirBloque(bloque.Datos, serie)
+		if err != nil {
+			log.Printf("Error al descomprimir un bloque de %s (%d–%d): %v", serie.Path, bloque.Inicio, bloque.Fin, err)
+			continue
+		}
+		for _, medicion := range mediciones {
+			if medicion.Tiempo >= desde && medicion.Tiempo <= hasta {
+				valores[medicion.Tiempo] = medicion.Valor
+			}
+		}
+	}
+	for _, medicion := range ingesta {
+		if medicion.Tiempo >= desde && medicion.Tiempo <= hasta {
+			valores[medicion.Tiempo] = medicion.Valor
+		}
+	}
+
+	resultados := make([]tipos.Medicion, 0, len(valores))
+	for tiempo, valor := range valores {
+		resultados = append(resultados, tipos.Medicion{Tiempo: tiempo, Valor: valor})
+	}
+	sort.Slice(resultados, func(i, j int) bool { return resultados[i].Tiempo < resultados[j].Tiempo })
 	return resultados, nil
 }
 
 // ConsultarUltimoPunto obtiene la última medición de cada serie que coincida con el patrón.
 // El parámetro path puede ser:
 //   - Path exacto: "sensor_01/temperatura"
-//   - Patrón con wildcard: "sensor_*/temperatura" o "*/temperatura"
+//   - Patrón con comodines MQTT: "+/temperatura" o "sensor_1/#"
 //
 // Los parámetros tiempoInicio y tiempoFin son opcionales:
 //   - Si ambos son nil: retorna el último punto absoluto de cada serie
@@ -183,6 +201,11 @@ func (me *GestorBorde) consultarRangoSerie(serie tipos.Serie, tiempoInicio, tiem
 // Retorna el último punto de CADA serie en formato columnar.
 // Las series sin datos son excluidas del resultado.
 func (me *GestorBorde) ConsultarUltimoPunto(path string, tiempoInicio, tiempoFin *time.Time) (tipos.ResultadoConsultaPunto, error) {
+	if err := me.entrar(); err != nil {
+		return tipos.ResultadoConsultaPunto{}, err
+	}
+	defer me.enVuelo.Done()
+
 	// Resolver series (path exacto o patrón wildcard)
 	series, err := me.resolverSeries(path)
 	if err != nil {
@@ -210,7 +233,7 @@ func (me *GestorBorde) ConsultarUltimoPunto(path string, tiempoInicio, tiempoFin
 	}
 
 	if len(puntos) == 0 {
-		return tipos.ResultadoConsultaPunto{}, fmt.Errorf("no hay mediciones para el patrón: %s", path)
+		return tipos.ResultadoConsultaPunto{}, sinDatos("no hay mediciones para el patrón: %s", path)
 	}
 
 	// Ordenar alfabéticamente por path
@@ -245,7 +268,7 @@ func (me *GestorBorde) consultarUltimoPuntoSerie(serie tipos.Serie, tiempoInicio
 			return tipos.Medicion{}, err
 		}
 		if len(resultado) == 0 {
-			return tipos.Medicion{}, fmt.Errorf("no hay mediciones en el rango para la serie: %s", serie.Path)
+			return tipos.Medicion{}, sinDatos("no hay mediciones en el rango para la serie: %s", serie.Path)
 		}
 		// Encontrar la medición más reciente
 		ultimaMedicion := resultado[0]
@@ -279,30 +302,33 @@ func (me *GestorBorde) consultarUltimoPuntoSerie(serie tipos.Serie, tiempoInicio
 	if hayIngesta {
 		return ultimaIngesta, nil
 	}
-	return tipos.Medicion{}, fmt.Errorf("no hay mediciones para la serie: %s", serie.Path)
+	return tipos.Medicion{}, sinDatos("no hay mediciones para la serie: %s", serie.Path)
 }
 
-// bloqueDeMayorFin devuelve el bloque cuyo fin es el mayor.
+// bloqueDeMayorFin devuelve el bloque cuyo fin es el mayor; si hay dos con
+// el mismo fin, el de mayor secuencia (N20). Elige con InfoBloques, sin
+// cargar datos, y lee solo ese bloque (43).
 func (me *GestorBorde) bloqueDeMayorFin(serieId int) (almacen.Bloque, bool, error) {
-	iter, err := me.db.BloquesEnRango(serieId, math.MinInt64, math.MaxInt64)
+	infos, err := me.db.InfoBloques(serieId)
 	if err != nil {
-		return almacen.Bloque{}, false, fmt.Errorf("error al crear iterador: %v", err)
+		return almacen.Bloque{}, false, fmt.Errorf("error al listar bloques: %v", err)
 	}
-	defer iter.Close()
-
-	var mejor almacen.Bloque
+	var mejor almacen.InfoBloque
 	hay := false
-	for iter.Siguiente() {
-		bloque := iter.Bloque()
-		if !hay || bloque.Fin > mejor.Fin {
+	for _, info := range infos {
+		if !hay || info.Fin > mejor.Fin || (info.Fin == mejor.Fin && info.Seq > mejor.Seq) {
 			hay = true
-			mejor = bloque
+			mejor = info
 		}
 	}
-	if err := iter.Error(); err != nil {
+	if !hay {
+		return almacen.Bloque{}, false, nil
+	}
+	datos, ok, err := me.db.ObtenerBloque(serieId, mejor.Inicio, mejor.Fin, mejor.Seq)
+	if err != nil || !ok {
 		return almacen.Bloque{}, false, err
 	}
-	return mejor, hay, nil
+	return almacen.Bloque{SerieID: serieId, Inicio: mejor.Inicio, Fin: mejor.Fin, Seq: mejor.Seq, Datos: datos}, true, nil
 }
 
 func (me *GestorBorde) puntoDelBloque(datos []byte, serie tipos.Serie) (tipos.Medicion, error) {
@@ -322,49 +348,21 @@ func (me *GestorBorde) puntoDelBloque(datos []byte, serie tipos.Serie) (tipos.Me
 	return ultima, nil
 }
 
-// deberiaOmitirBloque determina si un bloque debe ser omitido basado en su rango temporal
-func (me *GestorBorde) deberiaOmitirBloque(clave string, tiempoInicio, tiempoFin int64) bool {
-	partes := strings.Split(clave, "/")
-
-	// Formato: data/XXXXXXXXXX/TTTTTTTTTTTTTTTTTTTT_TTTTTTTTTTTTTTTTTTTT
-	if len(partes) != 3 {
-		return false // Formato desconocido, no skip
-	}
-
-	tiempoRango := partes[2] // Índice correcto: 0=data, 1=serieID, 2=rango temporal
-	tiempoPartes := strings.Split(tiempoRango, "_")
-	if len(tiempoPartes) != 2 {
-		return false // Formato sin rango, no skip
-	}
-
-	bloqueInicio, err1 := strconv.ParseInt(tiempoPartes[0], 10, 64)
-	bloqueFin, err2 := strconv.ParseInt(tiempoPartes[1], 10, 64)
-
-	if err1 != nil || err2 != nil {
-		return false // Error parsing, no skip por seguridad
-	}
-
-	// Skip si no hay superposición temporal:
-	// El bloque termina antes que inicie nuestro rango, O
-	// El bloque inicia después que termine nuestro rango
-	if bloqueFin < tiempoInicio || bloqueInicio > tiempoFin {
-		return true
-	}
-
-	return false
-}
-
-// resolverSeries resuelve un path (exacto o con patrón wildcard) a una lista de series.
-// Si el path contiene "*", busca por patrón usando ListarSeriesPorPath.
-// Si no, busca la serie exacta usando ObtenerSeries.
+// resolverSeries resuelve un path (exacto o con patrón) a una lista de series.
+// Si el path tiene comodines ('+', '#' o '{variable}'), busca por patrón con
+// ListarSeriesPorPath. Si no, busca la serie exacta con ObtenerSeries.
+// Un patrón con '*' o mal formado devuelve error.
 func (me *GestorBorde) resolverSeries(path string) ([]tipos.Serie, error) {
-	if strings.Contains(path, "*") {
+	if err := tipos.ValidarPatron(path); err != nil {
+		return nil, err
+	}
+	if tipos.EsPatronWildcard(path) {
 		series, err := me.ListarSeriesPorPath(path)
 		if err != nil {
 			return nil, err
 		}
 		if len(series) == 0 {
-			return nil, fmt.Errorf("no se encontraron series para el patrón: %s", path)
+			return nil, conCausa(errSerieNoEncontrada, "no se encontraron series para el patrón: %s", path)
 		}
 		return series, nil
 	}
@@ -372,7 +370,7 @@ func (me *GestorBorde) resolverSeries(path string) ([]tipos.Serie, error) {
 	// Path exacto
 	serie, err := me.ObtenerSeries(path)
 	if err != nil {
-		return nil, fmt.Errorf("serie no encontrada: %s", path)
+		return nil, fmt.Errorf("%w: %s", errSerieNoEncontrada, path)
 	}
 	return []tipos.Serie{serie}, nil
 }
@@ -380,7 +378,7 @@ func (me *GestorBorde) resolverSeries(path string) ([]tipos.Serie, error) {
 // ConsultarAgregacion calcula una o más agregaciones sobre una o más series.
 // El parámetro path puede ser:
 //   - Path exacto: "sensor_01/temperatura"
-//   - Patrón con wildcard: "sensor_*/temperatura" o "*/temperatura"
+//   - Patrón con comodines MQTT: "+/temperatura" o "sensor_1/#"
 //
 // Soporta múltiples agregaciones en una sola pasada sobre los datos.
 // Retorna un valor agregado por cada serie y cada agregación.
@@ -390,6 +388,11 @@ func (me *GestorBorde) ConsultarAgregacion(
 	tiempoInicio, tiempoFin time.Time,
 	agregaciones []tipos.TipoAgregacion,
 ) (tipos.ResultadoAgregacion, error) {
+	if err := me.entrar(); err != nil {
+		return tipos.ResultadoAgregacion{}, err
+	}
+	defer me.enVuelo.Done()
+
 	if len(agregaciones) == 0 {
 		return tipos.ResultadoAgregacion{}, fmt.Errorf("debe especificar al menos una agregación")
 	}
@@ -401,15 +404,18 @@ func (me *GestorBorde) ConsultarAgregacion(
 	}
 
 	if len(resultado.Series) == 0 || len(resultado.Tiempos) == 0 {
-		return tipos.ResultadoAgregacion{}, fmt.Errorf("no hay datos en el rango especificado para: %s", path)
+		return tipos.ResultadoAgregacion{}, sinDatos("no hay datos en el rango especificado para: %s", path)
 	}
 
 	// Extraer valores por columna (serie) una sola vez
+	// cantidades cuenta los puntos de cualquier tipo: count no necesita convertirlos.
 	valoresPorSerie := make([][]float64, len(resultado.Series))
+	cantidades := make([]int, len(resultado.Series))
 	for colIdx := range resultado.Series {
 		var valoresColumna []float64
 		for filaIdx := range resultado.Tiempos {
 			if v := resultado.Valores[filaIdx][colIdx]; v != nil {
+				cantidades[colIdx]++
 				valorFloat, err := convertirAFloat64(v)
 				if err == nil {
 					valoresColumna = append(valoresColumna, valorFloat)
@@ -425,6 +431,10 @@ func (me *GestorBorde) ConsultarAgregacion(
 	for aggIdx, agregacion := range agregaciones {
 		valoresResultado[aggIdx] = make([]float64, len(resultado.Series))
 		for colIdx, valoresColumna := range valoresPorSerie {
+			if agregacion == tipos.AgregacionConteo && cantidades[colIdx] > 0 {
+				valoresResultado[aggIdx][colIdx] = float64(cantidades[colIdx])
+				continue
+			}
 			if len(valoresColumna) == 0 {
 				valoresResultado[aggIdx][colIdx] = math.NaN()
 				continue
@@ -452,7 +462,7 @@ func (me *GestorBorde) ConsultarAgregacion(
 //
 // El parámetro path puede ser:
 //   - Path exacto: "sensor_01/temperatura"
-//   - Patrón con wildcard: "sensor_*/temperatura"
+//   - Patrón con comodines MQTT: "+/temperatura"
 //
 // Ejemplo: ConsultarAgregacionTemporal("sensor_01/temp", inicio, fin, []TipoAgregacion{AgregacionMinimo, AgregacionMaximo}, time.Hour)
 // retorna el mínimo y máximo por cada hora en el rango para cada serie.
@@ -462,11 +472,19 @@ func (me *GestorBorde) ConsultarAgregacionTemporal(
 	agregaciones []tipos.TipoAgregacion,
 	intervalo time.Duration,
 ) (tipos.ResultadoAgregacionTemporal, error) {
+	if err := me.entrar(); err != nil {
+		return tipos.ResultadoAgregacionTemporal{}, err
+	}
+	defer me.enVuelo.Done()
+
 	if intervalo <= 0 {
 		return tipos.ResultadoAgregacionTemporal{}, fmt.Errorf("el intervalo debe ser mayor a cero")
 	}
 	if len(agregaciones) == 0 {
 		return tipos.ResultadoAgregacionTemporal{}, fmt.Errorf("debe especificar al menos una agregación")
+	}
+	if err := tipos.ValidarIntervalos(tiempoInicio.UnixNano(), tiempoFin.UnixNano(), intervalo.Nanoseconds()); err != nil {
+		return tipos.ResultadoAgregacionTemporal{}, errorValidacion{err.Error()}
 	}
 
 	// Usar ConsultarRango para obtener datos en formato tabular
@@ -477,19 +495,22 @@ func (me *GestorBorde) ConsultarAgregacionTemporal(
 
 	// Si no hay datos, retornar error
 	if len(resultado.Series) == 0 || len(resultado.Tiempos) == 0 {
-		return tipos.ResultadoAgregacionTemporal{}, fmt.Errorf("no hay datos en el rango especificado para: %s", path)
+		return tipos.ResultadoAgregacionTemporal{}, sinDatos("no hay datos en el rango especificado para: %s", path)
 	}
 
 	// Generar buckets temporales
-	intervalos := generarIntervalos(tiempoInicio.UnixNano(), tiempoFin.UnixNano(), intervalo.Nanoseconds())
+	intervalos := tipos.GenerarIntervalos(tiempoInicio.UnixNano(), tiempoFin.UnixNano(), intervalo.Nanoseconds())
 	numIntervalos := len(intervalos)
 	numSeries := len(resultado.Series)
 
 	// Inicializar acumuladores para cada [bucket][serie]
 	// Usamos slices para acumular valores antes de calcular la agregación
+	// cantidades cuenta los puntos de cualquier tipo: count no necesita convertirlos.
 	acumuladores := make([][][]float64, numIntervalos)
+	cantidades := make([][]int, numIntervalos)
 	for b := 0; b < numIntervalos; b++ {
 		acumuladores[b] = make([][]float64, numSeries)
+		cantidades[b] = make([]int, numSeries)
 		for s := 0; s < numSeries; s++ {
 			acumuladores[b][s] = make([]float64, 0)
 		}
@@ -511,6 +532,7 @@ func (me *GestorBorde) ConsultarAgregacionTemporal(
 				continue
 			}
 
+			cantidades[bucketIdx][colIdx]++
 			valorFloat, err := convertirAFloat64(valor)
 			if err != nil {
 				continue
@@ -527,7 +549,9 @@ func (me *GestorBorde) ConsultarAgregacionTemporal(
 		for b := 0; b < numIntervalos; b++ {
 			valores[aggIdx][b] = make([]float64, numSeries)
 			for s := 0; s < numSeries; s++ {
-				if len(acumuladores[b][s]) == 0 {
+				if agregacion == tipos.AgregacionConteo && cantidades[b][s] > 0 {
+					valores[aggIdx][b][s] = float64(cantidades[b][s])
+				} else if len(acumuladores[b][s]) == 0 {
 					valores[aggIdx][b][s] = math.NaN()
 				} else {
 					valorAgregado, err := CalcularAgregacionSimple(acumuladores[b][s], agregacion)
@@ -547,15 +571,6 @@ func (me *GestorBorde) ConsultarAgregacionTemporal(
 		Agregaciones: agregaciones,
 		Valores:      valores,
 	}, nil
-}
-
-// generarIntervalos genera los timestamps de inicio de cada bucket temporal
-func generarIntervalos(tiempoInicio, tiempoFin, intervalo int64) []int64 {
-	var intervalos []int64
-	for t := tiempoInicio; t < tiempoFin; t += intervalo {
-		intervalos = append(intervalos, t)
-	}
-	return intervalos
 }
 
 // calcularIndiceIntervalo calcula el índice del bucket para un timestamp dado

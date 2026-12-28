@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -111,6 +113,7 @@ type mockClienteS3 struct {
 	listObjectsOutput  *s3.ListObjectsV2Output
 	getObjectOutput    *s3.GetObjectOutput
 	getObjectData      []byte
+	datosPorClave      map[string][]byte // si está, GetObject responde según la clave
 	putObjectOutput    *s3.PutObjectOutput
 	deleteObjectOutput *s3.DeleteObjectOutput
 	headBucketOutput   *s3.HeadBucketOutput
@@ -150,6 +153,9 @@ func (m *mockClienteS3) GetObject(ctx context.Context, params *s3.GetObjectInput
 	if m.getObjectErr != nil {
 		return nil, m.getObjectErr
 	}
+	if datos, ok := m.datosPorClave[aws.ToString(params.Key)]; ok {
+		return &s3.GetObjectOutput{Body: io.NopCloser(bytes.NewReader(datos))}, nil
+	}
 	if m.getObjectData != nil {
 		return &s3.GetObjectOutput{
 			Body: io.NopCloser(bytes.NewReader(m.getObjectData)),
@@ -180,7 +186,8 @@ func (m *mockClienteS3) DeleteObject(ctx context.Context, params *s3.DeleteObjec
 func TestCombinarResultadosTabulares_Vacio(t *testing.T) {
 	m := &GestorDespachador{}
 
-	resultado := m.combinarResultadosTabulares([]tipos.ResultadoConsultaRango{})
+	resultado, err := m.combinarResultadosTabulares([]tipos.ResultadoConsultaRango{})
+	require.NoError(t, err)
 
 	assert.Empty(t, resultado.Series)
 	assert.Empty(t, resultado.Tiempos)
@@ -200,7 +207,8 @@ func TestCombinarResultadosTabulares_UnaFuente(t *testing.T) {
 		},
 	}
 
-	resultado := m.combinarResultadosTabulares(entrada)
+	resultado, err := m.combinarResultadosTabulares(entrada)
+	require.NoError(t, err)
 
 	assert.Equal(t, []string{"/sensores/temp"}, resultado.Series)
 	assert.Equal(t, []int64{1000, 2000, 3000}, resultado.Tiempos)
@@ -225,7 +233,8 @@ func TestCombinarResultadosTabulares_MultiplesSeriesSinSolapamiento(t *testing.T
 		},
 	}
 
-	resultado := m.combinarResultadosTabulares(entrada)
+	resultado, err := m.combinarResultadosTabulares(entrada)
+	require.NoError(t, err)
 
 	// Series ordenadas alfabéticamente
 	assert.Equal(t, []string{"/sensores/humedad", "/sensores/temp"}, resultado.Series)
@@ -253,7 +262,8 @@ func TestCombinarResultadosTabulares_ConSolapamientoTiempos(t *testing.T) {
 		},
 	}
 
-	resultado := m.combinarResultadosTabulares(entrada)
+	resultado, err := m.combinarResultadosTabulares(entrada)
+	require.NoError(t, err)
 
 	// Series ordenadas alfabéticamente
 	assert.Equal(t, []string{"/sensores/humedad", "/sensores/temp"}, resultado.Series)
@@ -407,7 +417,7 @@ func TestBuscarSeriesPorPath_Exacto(t *testing.T) {
 		},
 	}
 
-	resultados, err := m.buscarSeriesPorPath("/sensores/temperatura")
+	resultados, err := m.buscarSeriesPorPath("/sensores/temperatura", "")
 
 	assert.NoError(t, err)
 	assert.Len(t, resultados, 1)
@@ -431,7 +441,7 @@ func TestBuscarSeriesPorPath_NoEncontrada(t *testing.T) {
 		},
 	}
 
-	_, err := m.buscarSeriesPorPath("/sensores/humedad")
+	_, err := m.buscarSeriesPorPath("/sensores/humedad", "")
 
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "no encontrada")
@@ -445,7 +455,7 @@ func TestBuscarSeriesPorPath_SinNodos(t *testing.T) {
 		nodos: make(map[string]*tipos.Nodo),
 	}
 
-	_, err := m.buscarSeriesPorPath("/sensores/temperatura")
+	_, err := m.buscarSeriesPorPath("/sensores/temperatura", "")
 
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "no encontrada")
@@ -468,8 +478,8 @@ func TestBuscarSeriesPorPath_Wildcard(t *testing.T) {
 		},
 	}
 
-	// Buscar con wildcard */temperatura
-	resultados, err := m.buscarSeriesPorPath("*/temperatura")
+	// Buscar con comodín +/temperatura
+	resultados, err := m.buscarSeriesPorPath("+/temperatura", "")
 
 	assert.NoError(t, err)
 	assert.Len(t, resultados, 1)
@@ -493,8 +503,8 @@ func TestBuscarSeriesPorPath_WildcardMultiples(t *testing.T) {
 		},
 	}
 
-	// Buscar con wildcard sensores/*
-	resultados, err := m.buscarSeriesPorPath("sensores/*")
+	// Buscar con comodín sensores/#
+	resultados, err := m.buscarSeriesPorPath("sensores/#", "")
 
 	assert.NoError(t, err)
 	assert.Len(t, resultados, 2)
@@ -519,7 +529,7 @@ func TestBuscarSeriesPorPath_WildcardSinCoincidencias(t *testing.T) {
 		},
 	}
 
-	_, err := m.buscarSeriesPorPath("*/presion")
+	_, err := m.buscarSeriesPorPath("+/presion", "")
 
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "no encontrada")
@@ -547,7 +557,7 @@ func TestBuscarSeriesPorPath_MultiplesNodos(t *testing.T) {
 	}
 
 	// Buscar serie exacta en nodo2
-	resultados, err := m.buscarSeriesPorPath("/sensores/humedad")
+	resultados, err := m.buscarSeriesPorPath("/sensores/humedad", "")
 
 	assert.NoError(t, err)
 	assert.Len(t, resultados, 1)
@@ -778,7 +788,7 @@ func TestListarBloquesEnRango_SinBloques(t *testing.T) {
 		config: tipos.ConfiguracionS3{Bucket: "test-bucket"},
 	}
 
-	bloques, err := m.listarBloquesEnRango("nodo1", 1, 1000, 5000)
+	bloques, err := m.listarBloquesEnRango(t.Context(), "nodo1", 1, 1000, 5000)
 
 	assert.NoError(t, err)
 	assert.Empty(t, bloques)
@@ -790,9 +800,9 @@ func TestListarBloquesEnRango_ConBloques(t *testing.T) {
 	mockS3 := &mockClienteS3{
 		listObjectsOutput: &s3.ListObjectsV2Output{
 			Contents: []s3types.Object{
-				{Key: aws.String("nodo1/0000000001_00000000000000001000_00000000000000002000")},
-				{Key: aws.String("nodo1/0000000001_00000000000000002000_00000000000000003000")},
-				{Key: aws.String("nodo1/0000000001_00000000000000003000_00000000000000004000")},
+				{Key: aws.String("nodo1/0000000001_00000000000000002000_00000000000000001000_00000000000000000001")},
+				{Key: aws.String("nodo1/0000000001_00000000000000003000_00000000000000002000_00000000000000000002")},
+				{Key: aws.String("nodo1/0000000001_00000000000000004000_00000000000000003000_00000000000000000003")},
 			},
 		},
 	}
@@ -803,7 +813,7 @@ func TestListarBloquesEnRango_ConBloques(t *testing.T) {
 	}
 
 	// Rango que intersecta con los primeros dos bloques
-	bloques, err := m.listarBloquesEnRango("nodo1", 1, 1500, 2500)
+	bloques, err := m.listarBloquesEnRango(t.Context(), "nodo1", 1, 1500, 2500)
 
 	assert.NoError(t, err)
 	assert.Len(t, bloques, 2)
@@ -815,9 +825,9 @@ func TestListarBloquesEnRango_TodosLosBloques(t *testing.T) {
 	mockS3 := &mockClienteS3{
 		listObjectsOutput: &s3.ListObjectsV2Output{
 			Contents: []s3types.Object{
-				{Key: aws.String("nodo1/0000000001_00000000000000001000_00000000000000002000")},
-				{Key: aws.String("nodo1/0000000001_00000000000000002000_00000000000000003000")},
-				{Key: aws.String("nodo1/0000000001_00000000000000003000_00000000000000004000")},
+				{Key: aws.String("nodo1/0000000001_00000000000000002000_00000000000000001000_00000000000000000004")},
+				{Key: aws.String("nodo1/0000000001_00000000000000003000_00000000000000002000_00000000000000000005")},
+				{Key: aws.String("nodo1/0000000001_00000000000000004000_00000000000000003000_00000000000000000006")},
 			},
 		},
 	}
@@ -828,7 +838,7 @@ func TestListarBloquesEnRango_TodosLosBloques(t *testing.T) {
 	}
 
 	// Rango amplio que cubre todos los bloques
-	bloques, err := m.listarBloquesEnRango("nodo1", 1, 0, 10000)
+	bloques, err := m.listarBloquesEnRango(t.Context(), "nodo1", 1, 0, 10000)
 
 	assert.NoError(t, err)
 	assert.Len(t, bloques, 3)
@@ -840,8 +850,8 @@ func TestListarBloquesEnRango_NingunBloqueEnRango(t *testing.T) {
 	mockS3 := &mockClienteS3{
 		listObjectsOutput: &s3.ListObjectsV2Output{
 			Contents: []s3types.Object{
-				{Key: aws.String("nodo1/0000000001_00000000000000001000_00000000000000002000")},
-				{Key: aws.String("nodo1/0000000001_00000000000000002000_00000000000000003000")},
+				{Key: aws.String("nodo1/0000000001_00000000000000002000_00000000000000001000_00000000000000000007")},
+				{Key: aws.String("nodo1/0000000001_00000000000000003000_00000000000000002000_00000000000000000008")},
 			},
 		},
 	}
@@ -852,7 +862,7 @@ func TestListarBloquesEnRango_NingunBloqueEnRango(t *testing.T) {
 	}
 
 	// Rango que no intersecta con ningun bloque
-	bloques, err := m.listarBloquesEnRango("nodo1", 1, 5000, 6000)
+	bloques, err := m.listarBloquesEnRango(t.Context(), "nodo1", 1, 5000, 6000)
 
 	assert.NoError(t, err)
 	assert.Empty(t, bloques)
@@ -870,7 +880,7 @@ func TestListarBloquesEnRango_ErrorS3(t *testing.T) {
 		config: tipos.ConfiguracionS3{Bucket: "test-bucket"},
 	}
 
-	_, err := m.listarBloquesEnRango("nodo1", 1, 1000, 5000)
+	_, err := m.listarBloquesEnRango(t.Context(), "nodo1", 1, 1000, 5000)
 
 	assert.Error(t, err)
 	t.Log("listarBloquesEnRango retorna error cuando S3 falla")
@@ -881,10 +891,10 @@ func TestListarBloquesEnRango_FormatoIncorrecto(t *testing.T) {
 	mockS3 := &mockClienteS3{
 		listObjectsOutput: &s3.ListObjectsV2Output{
 			Contents: []s3types.Object{
-				{Key: aws.String("nodo1/0000000001_00000000000000001000_00000000000000002000")}, // Correcto
-				{Key: aws.String("nodo1/0000000001_bloque_invalido")},                           // Incorrecto
-				{Key: aws.String("nodo1/0000000001")},                                           // Sin tiempos
-				{Key: aws.String("nodo1/0000000001_00000000000000003000_00000000000000004000")}, // Correcto
+				{Key: aws.String("nodo1/0000000001_00000000000000002000_00000000000000001000_00000000000000000009")}, // Correcto
+				{Key: aws.String("nodo1/0000000001_bloque_invalido")},                                                // Incorrecto
+				{Key: aws.String("nodo1/0000000001")},                                                                // Sin tiempos
+				{Key: aws.String("nodo1/0000000001_00000000000000004000_00000000000000003000_00000000000000000010")}, // Correcto
 			},
 		},
 	}
@@ -894,21 +904,23 @@ func TestListarBloquesEnRango_FormatoIncorrecto(t *testing.T) {
 		config: tipos.ConfiguracionS3{Bucket: "test-bucket"},
 	}
 
-	bloques, err := m.listarBloquesEnRango("nodo1", 1, 0, 10000)
+	bloques, err := m.listarBloquesEnRango(t.Context(), "nodo1", 1, 0, 10000)
 
 	assert.NoError(t, err)
 	assert.Len(t, bloques, 2) // Solo los bloques con formato correcto
 	t.Log("listarBloquesEnRango ignora bloques con formato incorrecto")
 }
 
-// TestListarBloquesEnRango_OrdenPorTiempo verifica que los bloques estan ordenados
-func TestListarBloquesEnRango_OrdenPorTiempo(t *testing.T) {
+// TestListarBloquesEnRango_OrdenPorSecuencia verifica que los bloques salen
+// ordenados por secuencia, no por tiempo: el último combinado es el escrito
+// último (N20).
+func TestListarBloquesEnRango_OrdenPorSecuencia(t *testing.T) {
 	mockS3 := &mockClienteS3{
 		listObjectsOutput: &s3.ListObjectsV2Output{
 			Contents: []s3types.Object{
-				{Key: aws.String("nodo1/0000000001_00000000000000003000_00000000000000004000")},
-				{Key: aws.String("nodo1/0000000001_00000000000000001000_00000000000000002000")},
-				{Key: aws.String("nodo1/0000000001_00000000000000002000_00000000000000003000")},
+				{Key: aws.String("nodo1/0000000001_00000000000000004000_00000000000000003000_00000000000000000001")},
+				{Key: aws.String("nodo1/0000000001_00000000000000002000_00000000000000001000_00000000000000000003")},
+				{Key: aws.String("nodo1/0000000001_00000000000000003000_00000000000000002000_00000000000000000002")},
 			},
 		},
 	}
@@ -918,15 +930,13 @@ func TestListarBloquesEnRango_OrdenPorTiempo(t *testing.T) {
 		config: tipos.ConfiguracionS3{Bucket: "test-bucket"},
 	}
 
-	bloques, err := m.listarBloquesEnRango("nodo1", 1, 0, 10000)
+	bloques, err := m.listarBloquesEnRango(t.Context(), "nodo1", 1, 0, 10000)
 
 	assert.NoError(t, err)
 	assert.Len(t, bloques, 3)
-	// Verificar orden ascendente (los nombres tienen padding, asi que sort.Strings funciona)
-	assert.Contains(t, bloques[0], "00000000000000001000")
-	assert.Contains(t, bloques[1], "00000000000000002000")
-	assert.Contains(t, bloques[2], "00000000000000003000")
-	t.Log("listarBloquesEnRango retorna bloques ordenados por tiempo")
+	assert.True(t, strings.HasSuffix(bloques[0], "_00000000000000000001"))
+	assert.True(t, strings.HasSuffix(bloques[1], "_00000000000000000002"))
+	assert.True(t, strings.HasSuffix(bloques[2], "_00000000000000000003"))
 }
 
 // ============================================================================
@@ -949,7 +959,7 @@ func TestConsultarDatosS3_SinBloques(t *testing.T) {
 	nodo := tipos.Nodo{NodoID: "nodo1"}
 	serie := tipos.Serie{SerieId: 1}
 
-	mediciones, err := m.consultarDatosS3(nodo, serie, 1000, 5000)
+	mediciones, err := m.consultarDatosS3(t.Context(), nodo, serie, 1000, 5000)
 
 	assert.NoError(t, err)
 	assert.Empty(t, mediciones)
@@ -970,7 +980,7 @@ func TestConsultarDatosS3_ErrorListando(t *testing.T) {
 	nodo := tipos.Nodo{NodoID: "nodo1"}
 	serie := tipos.Serie{SerieId: 1}
 
-	_, err := m.consultarDatosS3(nodo, serie, 1000, 5000)
+	_, err := m.consultarDatosS3(t.Context(), nodo, serie, 1000, 5000)
 
 	assert.Error(t, err)
 	t.Log("consultarDatosS3 retorna error cuando falla el listado")
@@ -1281,7 +1291,7 @@ func TestDescargarYDescomprimirBloque_Exitoso(t *testing.T) {
 		CompresionBloque: tipos.SinCompresionBloque,
 	}
 
-	resultado, err := m.descargarYDescomprimirBloque("nodo1/data/0000000001/bloque", serie)
+	resultado, err := m.descargarYDescomprimirBloque(t.Context(), "nodo1/data/0000000001/bloque", serie)
 
 	assert.NoError(t, err)
 	assert.Len(t, resultado, 3)
@@ -1308,7 +1318,7 @@ func TestDescargarYDescomprimirBloque_ErrorDescarga(t *testing.T) {
 		CompresionBloque: tipos.SinCompresionBloque,
 	}
 
-	_, err := m.descargarYDescomprimirBloque("nodo1/data/0000000001/bloque", serie)
+	_, err := m.descargarYDescomprimirBloque(t.Context(), "nodo1/data/0000000001/bloque", serie)
 
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "descargando")
@@ -1333,7 +1343,7 @@ func TestDescargarYDescomprimirBloque_ErrorDescompresion(t *testing.T) {
 		CompresionBloque: tipos.LZ4, // Espera LZ4 pero recibe datos invalidos
 	}
 
-	_, err := m.descargarYDescomprimirBloque("nodo1/data/0000000001/bloque", serie)
+	_, err := m.descargarYDescomprimirBloque(t.Context(), "nodo1/data/0000000001/bloque", serie)
 
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "descomprimiendo")
@@ -1359,7 +1369,7 @@ func TestConsultarDatosS3_ConBloquesValidos(t *testing.T) {
 	mockS3 := &mockClienteS3{
 		listObjectsOutput: &s3.ListObjectsV2Output{
 			Contents: []s3types.Object{
-				{Key: aws.String("nodo1/0000000001_00000000000000001000_00000000000000004000")},
+				{Key: aws.String("nodo1/0000000001_00000000000000004000_00000000000000001000_00000000000000000014")},
 			},
 		},
 		getObjectData: bloqueComprimido,
@@ -1379,7 +1389,7 @@ func TestConsultarDatosS3_ConBloquesValidos(t *testing.T) {
 	}
 
 	// Consultar rango que incluye solo algunas mediciones
-	resultado, err := m.consultarDatosS3(nodo, serie, 1500, 3500)
+	resultado, err := m.consultarDatosS3(t.Context(), nodo, serie, 1500, 3500)
 
 	assert.NoError(t, err)
 	// Debe filtrar solo mediciones en el rango [1500, 3500]
@@ -1410,7 +1420,7 @@ func TestConsultarUltimoPunto_DesdeS3(t *testing.T) {
 	mockS3 := &mockClienteS3{
 		listObjectsOutput: &s3.ListObjectsV2Output{
 			Contents: []s3types.Object{
-				{Key: aws.String("nodo1/0000000001_00000000000000001000_00000000000000003000")},
+				{Key: aws.String("nodo1/0000000001_00000000000000003000_00000000000000001000_00000000000000000015")},
 			},
 		},
 		getObjectData: bloqueComprimido,
@@ -2010,6 +2020,43 @@ func TestConsultarAgregacion_Count(t *testing.T) {
 	t.Log("ConsultarAgregacion calcula count correctamente")
 }
 
+// Falencia 17: count cuenta los puntos de cualquier tipo, sin convertirlos.
+func TestConsultarAgregacion_CountSobreBooleanoYTexto(t *testing.T) {
+	aggs := []tipos.TipoAgregacion{tipos.AgregacionPromedio, tipos.AgregacionConteo}
+	for nombre, valores := range map[string][]any{
+		"Boolean": {true, false, true},
+		"Text":    {"a", "b", "a"},
+	} {
+		t.Run(nombre, func(t *testing.T) {
+			m := &GestorDespachador{
+				nodos: map[string]*tipos.Nodo{"nodo1": {
+					NodoID:    "nodo1",
+					Direccion: "192.168.1.100",
+					Series:    map[string]tipos.Serie{"nodo1/evento": {SerieId: 1, Path: "nodo1/evento"}},
+				}},
+				clienteBorde: &mockClienteBorde{respuestaRango: crearRespuestaRangoTabular("nodo1/evento", []tipos.Medicion{
+					{Tiempo: 1000, Valor: valores[0]},
+					{Tiempo: 2000, Valor: valores[1]},
+					{Tiempo: 3000, Valor: valores[2]},
+				})},
+				s3:     &mockClienteS3{listObjectsOutput: &s3.ListObjectsV2Output{Contents: []s3types.Object{}}},
+				config: tipos.ConfiguracionS3{Bucket: "test-bucket"},
+			}
+
+			total, err := m.ConsultarAgregacion(t.Context(), "nodo1/evento", time.Unix(0, 1000), time.Unix(0, 3000), aggs)
+			require.NoError(t, err)
+			assert.True(t, math.IsNaN(total.Valores[0][0]), "no hay promedio de valores no numéricos")
+			assert.Equal(t, 3.0, total.Valores[1][0])
+
+			porIntervalo, err := m.ConsultarAgregacionTemporal(t.Context(), "nodo1/evento", time.Unix(0, 1000), time.Unix(0, 7000), aggs, 2000)
+			require.NoError(t, err)
+			assert.Equal(t, 2.0, porIntervalo.Valores[1][0][0])
+			assert.Equal(t, 1.0, porIntervalo.Valores[1][1][0])
+			assert.True(t, math.IsNaN(porIntervalo.Valores[1][2][0]), "un intervalo sin datos sigue siendo NaN")
+		})
+	}
+}
+
 // TestConsultarAgregacion_SinDatos verifica error cuando no hay datos
 func TestConsultarAgregacion_SinDatos(t *testing.T) {
 	mockBorde := &mockClienteBorde{
@@ -2312,64 +2359,67 @@ func TestCoincidePath_Exacto(t *testing.T) {
 	t.Log("tipos.CoincidePath funciona correctamente con path exacto")
 }
 
-// TestCoincidePath_WildcardGlobal verifica patron "*" que coincide con todo
+// TestCoincidePath_WildcardGlobal verifica el patrón "#" que coincide con todo
 func TestCoincidePath_WildcardGlobal(t *testing.T) {
-	assert.True(t, tipos.CoincidePath("sensor_01/temp", "*"))
-	assert.True(t, tipos.CoincidePath("cualquier/cosa", "*"))
-	assert.True(t, tipos.CoincidePath("a", "*"))
-	t.Log("tipos.CoincidePath con '*' coincide con cualquier path")
+	assert.True(t, tipos.CoincidePath("sensor_01/temp", "#"))
+	assert.True(t, tipos.CoincidePath("cualquier/cosa", "#"))
+	assert.True(t, tipos.CoincidePath("a", "#"))
+	assert.False(t, tipos.CoincidePath("swctl/reglas/r/estado", "#"), "# no alcanza a las series del sistema")
+	t.Log("tipos.CoincidePath con '#' coincide con cualquier path de usuario")
 }
 
 // TestCoincidePath_WildcardInicio verifica wildcard al inicio del patron
 func TestCoincidePath_WildcardInicio(t *testing.T) {
-	assert.True(t, tipos.CoincidePath("sensor_01/temp", "*/temp"))
-	assert.True(t, tipos.CoincidePath("sensor_02/temp", "*/temp"))
-	assert.True(t, tipos.CoincidePath("cualquier/temp", "*/temp"))
-	assert.False(t, tipos.CoincidePath("sensor_01/humidity", "*/temp"))
+	assert.True(t, tipos.CoincidePath("sensor_01/temp", "+/temp"))
+	assert.True(t, tipos.CoincidePath("sensor_02/temp", "+/temp"))
+	assert.True(t, tipos.CoincidePath("cualquier/temp", "+/temp"))
+	assert.False(t, tipos.CoincidePath("sensor_01/humidity", "+/temp"))
 	t.Log("tipos.CoincidePath con wildcard al inicio funciona correctamente")
 }
 
 // TestCoincidePath_WildcardFin verifica wildcard al final del patron
 func TestCoincidePath_WildcardFin(t *testing.T) {
-	assert.True(t, tipos.CoincidePath("sensor_01/temp", "sensor_01/*"))
-	assert.True(t, tipos.CoincidePath("sensor_01/humidity", "sensor_01/*"))
-	assert.False(t, tipos.CoincidePath("sensor_02/temp", "sensor_01/*"))
+	assert.True(t, tipos.CoincidePath("sensor_01/temp", "sensor_01/#"))
+	assert.True(t, tipos.CoincidePath("sensor_01/humidity", "sensor_01/#"))
+	assert.False(t, tipos.CoincidePath("sensor_02/temp", "sensor_01/#"))
 	t.Log("tipos.CoincidePath con wildcard al final funciona correctamente")
 }
 
 // TestCoincidePath_WildcardMedio verifica wildcard en el medio del patron
 func TestCoincidePath_WildcardMedio(t *testing.T) {
-	assert.True(t, tipos.CoincidePath("field_01/sensor_01/temp", "field_01/*/temp"))
-	assert.True(t, tipos.CoincidePath("field_01/sensor_02/temp", "field_01/*/temp"))
-	assert.False(t, tipos.CoincidePath("field_02/sensor_01/temp", "field_01/*/temp"))
-	assert.False(t, tipos.CoincidePath("field_01/sensor_01/humidity", "field_01/*/temp"))
+	assert.True(t, tipos.CoincidePath("field_01/sensor_01/temp", "field_01/+/temp"))
+	assert.True(t, tipos.CoincidePath("field_01/sensor_02/temp", "field_01/+/temp"))
+	assert.False(t, tipos.CoincidePath("field_02/sensor_01/temp", "field_01/+/temp"))
+	assert.False(t, tipos.CoincidePath("field_01/sensor_01/humidity", "field_01/+/temp"))
 	t.Log("tipos.CoincidePath con wildcard en el medio funciona correctamente")
 }
 
 // TestCoincidePath_MultipleWildcards verifica multiples wildcards
 func TestCoincidePath_MultipleWildcards(t *testing.T) {
-	assert.True(t, tipos.CoincidePath("field_01/sensor_01/temp", "*/*/temp"))
-	assert.True(t, tipos.CoincidePath("field_02/sensor_02/temp", "*/*/temp"))
-	assert.False(t, tipos.CoincidePath("field_01/sensor_01/humidity", "*/*/temp"))
+	assert.True(t, tipos.CoincidePath("field_01/sensor_01/temp", "+/+/temp"))
+	assert.True(t, tipos.CoincidePath("field_02/sensor_02/temp", "+/+/temp"))
+	assert.False(t, tipos.CoincidePath("field_01/sensor_01/humidity", "+/+/temp"))
 	t.Log("tipos.CoincidePath con multiples wildcards funciona correctamente")
 }
 
 // TestCoincidePath_DiferenteNivelProfundidad verifica profundidad vs wildcard final
 func TestCoincidePath_DiferenteNivelProfundidad(t *testing.T) {
-	// "*" al final del patrón matchea múltiples niveles (ver tipos.CoincidePath)
-	assert.True(t, tipos.CoincidePath("sensor_01/temp/interior", "sensor_01/*"))
+	// "#" al final del patrón matchea múltiples niveles (ver tipos.CoincidePath)
+	assert.True(t, tipos.CoincidePath("sensor_01/temp/interior", "sensor_01/#"))
 	assert.False(t, tipos.CoincidePath("sensor_01", "sensor_01/temp"))
-	assert.False(t, tipos.CoincidePath("a/b/c", "*/temp"))
-	t.Log("tipos.CoincidePath: trailing * multi-nivel; otros desajustes de profundidad no coinciden")
+	assert.False(t, tipos.CoincidePath("a/b/c", "+/temp"))
+	assert.False(t, tipos.CoincidePath("sensor_01/temp/interior", "sensor_01/+"), "+ cubre un solo nivel")
+	t.Log("tipos.CoincidePath: # final multinivel; otros desajustes de profundidad no coinciden")
 }
 
 // TestEsPatronWildcard verifica deteccion de wildcards
 func TestEsPatronWildcard(t *testing.T) {
-	assert.True(t, tipos.EsPatronWildcard("*/temp"))
-	assert.True(t, tipos.EsPatronWildcard("sensor_01/*"))
-	assert.True(t, tipos.EsPatronWildcard("*"))
+	assert.True(t, tipos.EsPatronWildcard("+/temp"))
+	assert.True(t, tipos.EsPatronWildcard("sensor_01/#"))
+	assert.True(t, tipos.EsPatronWildcard("#"))
 	assert.False(t, tipos.EsPatronWildcard("sensor_01/temp"))
 	assert.False(t, tipos.EsPatronWildcard("sensor/temperatura"))
+	assert.False(t, tipos.EsPatronWildcard("sensor/*"), "'*' no es comodín")
 	t.Log("tipos.EsPatronWildcard detecta correctamente patrones con wildcard")
 }
 
@@ -2390,7 +2440,7 @@ func TestBuscarSeriesPorPath_Wildcard_Encontradas(t *testing.T) {
 	}
 
 	// Buscar todas las series de temperatura
-	resultados, err := m.buscarSeriesPorPath("*/temp")
+	resultados, err := m.buscarSeriesPorPath("+/temp", "")
 
 	assert.NoError(t, err)
 	assert.Len(t, resultados, 2)
@@ -2419,7 +2469,7 @@ func TestBuscarSeriesPorPath_Wildcard_NoEncontradas(t *testing.T) {
 		},
 	}
 
-	_, err := m.buscarSeriesPorPath("*/pressure")
+	_, err := m.buscarSeriesPorPath("+/pressure", "")
 
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "no encontrada")
@@ -2447,7 +2497,7 @@ func TestBuscarSeriesPorPath_Wildcard_MultiplesNodos(t *testing.T) {
 		},
 	}
 
-	resultados, err := m.buscarSeriesPorPath("*/temp")
+	resultados, err := m.buscarSeriesPorPath("+/temp", "")
 
 	assert.NoError(t, err)
 	assert.Len(t, resultados, 2)
@@ -2506,7 +2556,7 @@ func TestConsultarAgregacion_Wildcard_MultiplesSeries(t *testing.T) {
 	// Ahora columnar: cada serie tiene su propio promedio
 	// serie1: (10 + 20) / 2 = 15
 	// serie2: (15 + 25) / 2 = 20
-	resultado, err := m.ConsultarAgregacion(t.Context(), "*/temp", inicio, fin, []tipos.TipoAgregacion{tipos.AgregacionPromedio})
+	resultado, err := m.ConsultarAgregacion(t.Context(), "+/temp", inicio, fin, []tipos.TipoAgregacion{tipos.AgregacionPromedio})
 
 	assert.NoError(t, err)
 	require.Len(t, resultado.Series, 2)
@@ -2534,7 +2584,7 @@ func TestConsultarAgregacion_Wildcard_SinCoincidencias(t *testing.T) {
 	inicio := time.Unix(0, 0)
 	fin := time.Unix(0, 1000)
 
-	_, err := m.ConsultarAgregacion(t.Context(), "*/pressure", inicio, fin, []tipos.TipoAgregacion{tipos.AgregacionPromedio})
+	_, err := m.ConsultarAgregacion(t.Context(), "+/pressure", inicio, fin, []tipos.TipoAgregacion{tipos.AgregacionPromedio})
 
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "no encontrada")
@@ -2581,7 +2631,7 @@ func TestConsultarAgregacion_Wildcard_Suma(t *testing.T) {
 	fin := time.Unix(0, 2000)
 
 	// 3 series, cada una con valor 10 -> cada serie tiene suma = 10
-	resultado, err := m.ConsultarAgregacion(t.Context(), "*/temp", inicio, fin, []tipos.TipoAgregacion{tipos.AgregacionSuma})
+	resultado, err := m.ConsultarAgregacion(t.Context(), "+/temp", inicio, fin, []tipos.TipoAgregacion{tipos.AgregacionSuma})
 
 	assert.NoError(t, err)
 	require.Len(t, resultado.Series, 3)
@@ -2631,7 +2681,7 @@ func TestConsultarAgregacion_Wildcard_Count(t *testing.T) {
 	fin := time.Unix(0, 3000)
 
 	// 2 series x 2 mediciones = cada serie tiene count = 2
-	resultado, err := m.ConsultarAgregacion(t.Context(), "*/temp", inicio, fin, []tipos.TipoAgregacion{tipos.AgregacionConteo})
+	resultado, err := m.ConsultarAgregacion(t.Context(), "+/temp", inicio, fin, []tipos.TipoAgregacion{tipos.AgregacionConteo})
 
 	assert.NoError(t, err)
 	require.Len(t, resultado.Series, 2)
@@ -2682,7 +2732,7 @@ func TestConsultarAgregacionTemporal_Wildcard(t *testing.T) {
 	fin := time.Unix(0, 1000)
 	intervalo := time.Duration(1000) // 1000ns = un solo bucket
 
-	resultado, err := m.ConsultarAgregacionTemporal(t.Context(), "*/temp", inicio, fin, []tipos.TipoAgregacion{tipos.AgregacionPromedio}, intervalo)
+	resultado, err := m.ConsultarAgregacionTemporal(t.Context(), "+/temp", inicio, fin, []tipos.TipoAgregacion{tipos.AgregacionPromedio}, intervalo)
 
 	assert.NoError(t, err)
 	assert.Len(t, resultado.Tiempos, 1)
@@ -2711,7 +2761,7 @@ func TestConsultarAgregacionTemporal_Wildcard_SinCoincidencias(t *testing.T) {
 	inicio := time.Unix(0, 0)
 	fin := time.Unix(0, 1000)
 
-	_, err := m.ConsultarAgregacionTemporal(t.Context(), "*/pressure", inicio, fin, []tipos.TipoAgregacion{tipos.AgregacionPromedio}, time.Second)
+	_, err := m.ConsultarAgregacionTemporal(t.Context(), "+/pressure", inicio, fin, []tipos.TipoAgregacion{tipos.AgregacionPromedio}, time.Second)
 
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "no encontrada")
@@ -2757,7 +2807,7 @@ func TestConsultarAgregacionTemporal_Wildcard_MultipleBuckets(t *testing.T) {
 	fin := time.Unix(0, 2000)
 	intervalo := time.Duration(1000)
 
-	resultado, err := m.ConsultarAgregacionTemporal(t.Context(), "*/temp", inicio, fin, []tipos.TipoAgregacion{tipos.AgregacionPromedio}, intervalo)
+	resultado, err := m.ConsultarAgregacionTemporal(t.Context(), "+/temp", inicio, fin, []tipos.TipoAgregacion{tipos.AgregacionPromedio}, intervalo)
 
 	assert.NoError(t, err)
 	assert.Len(t, resultado.Tiempos, 2)
@@ -2963,7 +3013,7 @@ func TestConsultarAgregacion_MultiplesAgregaciones_Wildcard(t *testing.T) {
 	}
 
 	resultado, err := m.ConsultarAgregacion(t.Context(),
-		"*/temp",
+		"+/temp",
 		inicio, fin,
 		[]tipos.TipoAgregacion{tipos.AgregacionMinimo, tipos.AgregacionMaximo},
 	)

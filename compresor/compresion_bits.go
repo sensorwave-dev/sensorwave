@@ -49,6 +49,8 @@ import (
 	"fmt"
 	"math/bits"
 	"slices"
+
+	"github.com/sensorwave-dev/sensorwave/tipos"
 )
 
 // CompresorBitsGenerico implementa compresión por bits para enteros
@@ -130,6 +132,18 @@ func (c *CompresorBitsGenerico[T]) Descomprimir(datos []byte) ([]T, error) {
 	}
 	if err := binary.Read(reader, binary.LittleEndian, &bitsNecesarios); err != nil {
 		return nil, fmt.Errorf("error leyendo bits_per_value: %v", err)
+	}
+
+	// Validar la cabecera antes de reservar memoria (falencia 40): un bloque
+	// corrupto podía declarar hasta 4·10⁹ valores y agotar la memoria.
+	if cantidad > tipos.MaxTamañoBloque {
+		return nil, corrupto("el bloque declara %d valores (máximo %d)", cantidad, tipos.MaxTamañoBloque)
+	}
+	if bitsNecesarios > 64 {
+		return nil, corrupto("%d bits por valor (máximo 64)", bitsNecesarios)
+	}
+	if uint64(cantidad)*uint64(bitsNecesarios) > uint64(reader.Len())*8 {
+		return nil, corrupto("faltan datos para %d valores de %d bits", cantidad, bitsNecesarios)
 	}
 
 	// Si bits es 0, todos los valores son iguales al minimo

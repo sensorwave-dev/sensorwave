@@ -26,7 +26,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"math"
+
+	"github.com/sensorwave-dev/sensorwave/tipos"
 )
 
 // Numeric es una restricción de tipo para valores numéricos
@@ -142,6 +145,9 @@ func (c *CompresorDeltaDeltaGenerico[T]) Descomprimir(datos []byte) ([]T, error)
 	valorAnterior := aInt64(segundoValor)
 
 	for buffer.Len() > 0 {
+		if len(resultado) >= tipos.MaxTamañoBloque {
+			return nil, corrupto("más de %d valores", tipos.MaxTamañoBloque)
+		}
 		// Leer flag
 		flag, err := buffer.ReadByte()
 		if err != nil {
@@ -159,9 +165,11 @@ func (c *CompresorDeltaDeltaGenerico[T]) Descomprimir(datos []byte) ([]T, error)
 			deltaDelta = int64(int8(b))
 
 		case 0x01: // 2 bytes
-			var b1, b2 byte
-			b1, _ = buffer.ReadByte()
-			b2, _ = buffer.ReadByte()
+			var b [2]byte
+			if _, err := io.ReadFull(buffer, b[:]); err != nil {
+				return nil, fmt.Errorf("error leyendo delta-delta de 2 bytes: %v", err)
+			}
+			b1, b2 := b[0], b[1]
 			deltaDelta = int64(int16(b1)<<8 | int16(b2))
 
 		case 0x02: // 4 bytes

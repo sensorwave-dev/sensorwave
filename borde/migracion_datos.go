@@ -3,67 +3,93 @@ package borde
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log"
-	"math"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go"
 	"github.com/sensorwave-dev/sensorwave/almacen"
 	"github.com/sensorwave-dev/sensorwave/tipos"
 )
 
-// clienteS3 es el cliente S3 para la migración
-// Usa la interfaz tipos.ClienteS3 para permitir inyección de mocks en tests
-var clienteS3 tipos.ClienteS3
-var configuracionS3 tipos.ConfiguracionS3
+const (
+	// limiteOperacionS3 es el tiempo máximo de cada operación. Es amplio por los
+	// enlaces rurales lentos: solo el ciclo de S3 espera.
+	limiteOperacionS3 = 60 * time.Second
 
-// configurarS3 configura la conexión a almacenamiento S3-compatible
+	// esperaAvisoS3 junta en una subida los cambios de catálogo seguidos.
+	esperaAvisoS3 = time.Second
+)
+
+// configurarS3 crea el cliente de este nodo. No usa la red: el bucket lo
+// verifica el ciclo de S3 (asegurarBucket), para que el arranque no dependa de
+// la nube.
 func (me *GestorBorde) configurarS3(cfg tipos.ConfiguracionS3) error {
-	configuracionS3 = cfg
-
-	// Crear cliente S3 usando la función centralizada
 	cliente, err := tipos.CrearClienteS3(cfg)
 	if err != nil {
 		return err
 	}
-	clienteS3 = cliente
-
-	// Verificar que el bucket existe, si no, intentar crearlo
-	ctx := context.TODO()
-	_, err = clienteS3.HeadBucket(ctx, &s3.HeadBucketInput{
-		Bucket: aws.String(cfg.Bucket),
-	})
-	if err != nil && !tipos.BucketNoExiste(err) {
-		return fmt.Errorf("error al verificar bucket: %v", err)
-	}
-	if err != nil {
-		log.Printf("El bucket %s no existe, intentando crearlo...", cfg.Bucket)
-		_, err = clienteS3.CreateBucket(ctx, &s3.CreateBucketInput{
-			Bucket: aws.String(cfg.Bucket),
-		})
-		if err != nil {
-			return fmt.Errorf("error al crear bucket: %v", err)
-		}
-		log.Printf("Bucket %s creado exitosamente", cfg.Bucket)
-	}
-
-	log.Printf("Conexión a S3 configurada exitosamente (endpoint: %s, bucket: %s)", cfg.Endpoint, cfg.Bucket)
+	me.clienteS3 = cliente
+	me.configS3 = cfg
+	log.Printf("S3 configurado (endpoint: %s, bucket: %s)", cfg.Endpoint, cfg.Bucket)
 	return nil
 }
 
-// migrarPorTiempoAlmacenamiento migra bloques de datos que excedan el tiempo de almacenamiento configurado
-// para cada serie. Solo migra series que tengan TiempoAlmacenamiento > 0.
+// contextoS3 devuelve el contexto de una operación de S3: con límite de tiempo
+// y cancelado al cerrar el nodo.
+func (me *GestorBorde) contextoS3() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(me.contexto, me.limiteS3)
+}
+
+// s3SinRespuesta distingue un problema de conexión (o un plazo vencido) de un
+// error que contestó S3. En el primer caso no tiene sentido seguir con los
+// demás objetos: cada uno esperaría el límite completo.
+func s3SinRespuesta(err error) bool {
+	var respuesta smithy.APIError
+	return err != nil && !errors.As(err, &respuesta)
+}
+
+// asegurarBucket verifica el bucket y lo crea si falta. Repite en cada vuelta
+// hasta lograrlo. Devuelve false si S3 no responde. Si responde con otro error
+// (por ejemplo, la credencial no permite HeadBucket) lo informa y sigue: las
+// subidas pueden funcionar igual.
+func (me *GestorBorde) asegurarBucket() bool {
+	if me.bucketListo {
+		return true
+	}
+	bucket := aws.String(me.configS3.Bucket)
+
+	ctx, cancelar := me.contextoS3()
+	defer cancelar()
+	_, err := me.clienteS3.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: bucket})
+	if tipos.BucketNoExiste(err) {
+		log.Printf("El bucket %s no existe, intentando crearlo...", me.configS3.Bucket)
+		ctxCrear, cancelarCrear := me.contextoS3()
+		defer cancelarCrear()
+		_, err = me.clienteS3.CreateBucket(ctxCrear, &s3.CreateBucketInput{Bucket: bucket})
+	}
+	if err != nil {
+		log.Printf("Advertencia: no se pudo verificar el bucket %s: %v", me.configS3.Bucket, err)
+		return !s3SinRespuesta(err)
+	}
+	me.bucketListo = true
+	log.Printf("Conexión a S3 verificada (bucket: %s)", me.configS3.Bucket)
+	return true
+}
+
+// migrarPorTiempoAlmacenamiento sube a S3 y borra del nodo los bloques vencidos.
+// Un bloque vence cuando su último punto es más viejo que la mayor entre el
+// TiempoAlmacenamiento de su serie y la ventana más larga de las reglas. Las
+// series con TiempoAlmacenamiento 0 son solo locales: nunca suben.
 func (me *GestorBorde) migrarPorTiempoAlmacenamiento() error {
 	// Verificar que S3 esté configurado
-	if clienteS3 == nil {
+	if me.clienteS3 == nil {
 		return fmt.Errorf("S3 no está configurado")
 	}
 
-	ctx := context.TODO()
 	ahora := time.Now().UnixNano()
 	contadorMigrados := 0
 	contadorEliminados := 0
@@ -85,40 +111,58 @@ func (me *GestorBorde) migrarPorTiempoAlmacenamiento() error {
 
 	log.Printf("Iniciando migración por tiempo de almacenamiento para %d series", len(seriesConTiempo))
 
+	// Un bloque no vence antes que la ventana más larga de las reglas: las
+	// reglas solo leen datos locales (N19).
+	ventana := int64(me.ventanaMaximaReglas())
+
 	// Procesar cada serie con tiempo de almacenamiento configurado
 	for _, serie := range seriesConTiempo {
-		tiempoLimite := ahora - serie.TiempoAlmacenamiento
+		tiempoLimite := ahora - max(serie.TiempoAlmacenamiento, ventana)
 
-		iter, err := me.db.BloquesEnRango(serie.SerieId, math.MinInt64, math.MaxInt64)
+		// Se eligen los vencidos sin cargar sus datos, y cada uno se lee
+		// justo antes de subirlo: un bloque por vez en memoria (43).
+		infos, err := me.db.InfoBloques(serie.SerieId)
 		if err != nil {
-			log.Printf("Error creando iterador para serie %s: %v", serie.Path, err)
+			log.Printf("Error listando bloques de la serie %s: %v", serie.Path, err)
 			continue
 		}
 
-		var aMigrar []almacen.Bloque
-		for iter.Siguiente() {
-			bloque := iter.Bloque()
-			if bloque.Fin < tiempoLimite {
-				aMigrar = append(aMigrar, bloque)
+		var aMigrar []almacen.InfoBloque
+		for _, info := range infos {
+			if info.Fin < tiempoLimite {
+				aMigrar = append(aMigrar, info)
 			}
 		}
-		iter.Close()
 
 		for _, bloque := range aMigrar {
-			nombreArchivo := tipos.GenerarClaveS3Datos(me.nodoID, bloque.SerieID, bloque.Inicio, bloque.Fin)
+			// Una migración larga no demora los cambios de catálogo.
+			me.atenderAvisoEnMigracion()
+			if !me.serieVigente(serie.Path, serie.SerieId) {
+				break // se eliminó mientras tanto: no volver a subir sus datos
+			}
 
-			_, err = clienteS3.PutObject(ctx, &s3.PutObjectInput{
-				Bucket: aws.String(configuracionS3.Bucket),
-				Key:    aws.String(nombreArchivo),
-				Body:   bytes.NewReader(bloque.Datos),
-			})
+			datos, ok, err := me.db.ObtenerBloque(serie.SerieId, bloque.Inicio, bloque.Fin, bloque.Seq)
+			if err != nil || !ok {
+				if err != nil {
+					log.Printf("Error leyendo un bloque de %s: %v", serie.Path, err)
+				}
+				continue
+			}
+
+			nombreArchivo := tipos.GenerarClaveS3Datos(me.nodoID, serie.SerieId, bloque.Inicio, bloque.Fin, bloque.Seq)
+
+			err = me.subirBloqueS3(nombreArchivo, datos)
 			if err != nil {
-				log.Printf("Error subiendo bloque a S3 (serie %d, %d-%d): %v", bloque.SerieID, bloque.Inicio, bloque.Fin, err)
+				log.Printf("Error subiendo bloque a S3 (serie %d, %d-%d): %v", serie.SerieId, bloque.Inicio, bloque.Fin, err)
+				if s3SinRespuesta(err) {
+					log.Printf("S3 no responde: la migración sigue en la próxima vuelta (%d bloques migrados en esta)", contadorMigrados)
+					return nil
+				}
 				continue
 			}
 			contadorMigrados++
 
-			err = me.db.BorrarBloque(bloque.SerieID, bloque.Inicio, bloque.Fin)
+			err = me.db.BorrarBloque(serie.SerieId, bloque.Inicio, bloque.Fin, bloque.Seq)
 			if err != nil {
 				log.Printf("Error eliminando bloque migrado: %v", err)
 				continue
@@ -136,31 +180,30 @@ func (me *GestorBorde) migrarPorTiempoAlmacenamiento() error {
 	return nil
 }
 
-// parsearTiempoFinDeClave extrae el tiempoFin de una clave con formato "datos/{serieId}/{tiempoInicio}_{tiempoFin}"
-func parsearTiempoFinDeClave(clave string) (int64, error) {
-	// Formato: datos/0000000001/00000000000000000001_00000000000000000002
-	partes := strings.Split(clave, "/")
-	if len(partes) != 3 {
-		return 0, fmt.Errorf("formato de clave inválido: %s", clave)
-	}
-
-	tiempos := strings.Split(partes[2], "_")
-	if len(tiempos) != 2 {
-		return 0, fmt.Errorf("formato de tiempos inválido: %s", partes[2])
-	}
-
-	tiempoFin, err := strconv.ParseInt(tiempos[1], 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("error parseando tiempoFin: %v", err)
-	}
-
-	return tiempoFin, nil
+func (me *GestorBorde) subirBloqueS3(clave string, datos []byte) error {
+	ctx, cancelar := me.contextoS3()
+	defer cancelar()
+	_, err := me.clienteS3.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(me.configS3.Bucket),
+		Key:    aws.String(clave),
+		Body:   bytes.NewReader(datos),
+	})
+	return err
 }
 
-// iniciarCicloS3 arranca el reintento de S3 cuando Crear dejó un cliente.
-// La primera vuelta y cada IntervaloS3 vuelven a subir el catálogo por si un
-// aviso inmediato no llegó, y procesan borrados pendientes y migración.
-// Se detiene al cerrar el gestor.
+// serieVigente informa si la serie sigue existiendo con ese mismo ID.
+func (me *GestorBorde) serieVigente(path string, serieId int) bool {
+	me.cache.mu.RLock()
+	defer me.cache.mu.RUnlock()
+	serie, existe := me.cache.datos[path]
+	return existe && serie.SerieId == serieId
+}
+
+// iniciarCicloS3 arranca la tarea que habla con S3, cuando Crear dejó un
+// cliente. Atiende los avisos de cambios de catálogo y de borrados apenas
+// llegan. La primera vuelta y cada IntervaloS3 vuelven a subir el catálogo, por
+// si una subida falló o el nodo se apagó antes de hacerla, y además migran los
+// bloques vencidos. Se detiene al cerrar el gestor.
 func (me *GestorBorde) iniciarCicloS3() {
 	me.fondo.Add(1)
 	go func() {
@@ -177,6 +220,12 @@ func (me *GestorBorde) iniciarCicloS3() {
 				return
 			case <-ticker.C:
 				me.ejecutarCicloS3()
+			case <-me.avisoS3:
+				select {
+				case <-me.finalizado:
+				case <-time.After(me.esperaAviso):
+					me.atenderAvisoS3()
+				}
 			}
 		}
 	}()
@@ -190,52 +239,78 @@ func (me *GestorBorde) EjecutarCicloS3() {
 	me.ejecutarCicloS3()
 }
 
-// ResumenAlmacenLocal cuenta los bloques de datos/, sus bytes y los puntos
-// que siguen en ingesta.
-func (me *GestorBorde) ResumenAlmacenLocal() (bloques int, nbytes int64, ingesta int, err error) {
-	me.cache.mu.RLock()
-	defer me.cache.mu.RUnlock()
-	for _, serie := range me.cache.datos {
-		iter, errIter := me.db.BloquesEnRango(serie.SerieId, math.MinInt64, math.MaxInt64)
-		if errIter != nil {
-			return 0, 0, 0, errIter
-		}
-		for iter.Siguiente() {
-			bloques++
-			nbytes += int64(len(iter.Bloque().Datos))
-		}
-		if errIter = iter.Error(); errIter != nil {
-			iter.Close()
-			return 0, 0, 0, errIter
-		}
-		iter.Close()
-		ingesta += me.contarPuntosIngesta(serie.SerieId)
+// ejecutarCicloS3 sube el catálogo, procesa los borrados pendientes y migra.
+// Si S3 no responde, deja el resto para la próxima vuelta.
+func (me *GestorBorde) ejecutarCicloS3() {
+	me.muCicloS3.Lock()
+	defer me.muCicloS3.Unlock()
+
+	if me.clienteS3 == nil || me.cerrando() {
+		return
 	}
-	return bloques, nbytes, ingesta, nil
+	if !me.asegurarBucket() || !me.sincronizarCatalogo() {
+		return
+	}
+	if err := me.migrarPorTiempoAlmacenamiento(); err != nil {
+		log.Printf("Error en migración automática: %v", err)
+	}
 }
 
-// ejecutarCicloS3 reintenta el catálogo, los borrados pendientes y la migración.
-// El aviso principal ocurre al cambiar series, tags o reglas. Esta vuelta cubre
-// las subidas que fallaron por conectividad.
-func (me *GestorBorde) ejecutarCicloS3() {
-	select {
-	case <-me.finalizado:
+// atenderAvisoS3 sube el catálogo y procesa los borrados, sin migrar.
+func (me *GestorBorde) atenderAvisoS3() {
+	me.muCicloS3.Lock()
+	defer me.muCicloS3.Unlock()
+
+	if me.clienteS3 == nil || me.cerrando() {
 		return
+	}
+	if me.asegurarBucket() {
+		me.sincronizarCatalogo()
+	}
+}
+
+// atenderAvisoEnMigracion atiende un aviso entre dos bloques, sin repetir la
+// subida más seguido que esperaAviso.
+func (me *GestorBorde) atenderAvisoEnMigracion() {
+	if time.Since(me.ultimaSubida) < me.esperaAviso {
+		return
+	}
+	select {
+	case <-me.avisoS3:
+		me.sincronizarCatalogo()
 	default:
 	}
+}
 
-	if clienteS3 == nil {
-		return
+// sincronizarCatalogo sube el catálogo y procesa los borrados pendientes.
+// Devuelve false si S3 no responde.
+func (me *GestorBorde) sincronizarCatalogo() bool {
+	// El estado se lee después de descartar el aviso: si hay un cambio nuevo,
+	// entra en esta subida o deja otro aviso.
+	select {
+	case <-me.avisoS3:
+	default:
 	}
-
-	if err := me.registrarEnS3(); err != nil {
+	err := me.registrarEnS3()
+	me.ultimaSubida = time.Now()
+	if err != nil {
 		log.Printf("Advertencia: error registrando nodo en S3: %v", err)
+		if s3SinRespuesta(err) {
+			return false
+		}
 	}
 	if err := me.procesarEliminacionesPendientes(); err != nil {
 		log.Printf("Error procesando eliminaciones pendientes de S3: %v", err)
 	}
-	if err := me.migrarPorTiempoAlmacenamiento(); err != nil {
-		log.Printf("Error en migración automática: %v", err)
+	return true
+}
+
+func (me *GestorBorde) cerrando() bool {
+	select {
+	case <-me.finalizado:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -323,72 +398,56 @@ func (me *GestorBorde) eliminarPendienteCompletado(serieId int) error {
 // eliminarSerieDeS3 elimina todos los objetos de una serie en S3
 // Retorna el número de objetos eliminados y un error si falla
 func (me *GestorBorde) eliminarSerieDeS3(serieId int) (int, error) {
-	if clienteS3 == nil {
+	if me.clienteS3 == nil {
 		return 0, fmt.Errorf("S3 no está configurado")
 	}
 
-	ctx := context.TODO()
 	prefijo := tipos.GenerarPrefijoS3Serie(me.nodoID, serieId)
 	objetosEliminados := 0
 
-	// Listar objetos con el prefijo de la serie
-	listInput := &s3.ListObjectsV2Input{
-		Bucket: aws.String(configuracionS3.Bucket),
+	entrada := &s3.ListObjectsV2Input{
+		Bucket: aws.String(me.configS3.Bucket),
 		Prefix: aws.String(prefijo),
 	}
-
-	resultado, err := clienteS3.ListObjectsV2(ctx, listInput)
-	if err != nil {
-		return 0, fmt.Errorf("error listando objetos en S3: %v", err)
-	}
-
-	// Eliminar cada objeto encontrado
-	for _, objeto := range resultado.Contents {
-		_, err := clienteS3.DeleteObject(ctx, &s3.DeleteObjectInput{
-			Bucket: aws.String(configuracionS3.Bucket),
-			Key:    objeto.Key,
-		})
+	for {
+		pagina, err := me.listarObjetosS3(entrada)
 		if err != nil {
-			return objetosEliminados, fmt.Errorf("error eliminando objeto %s: %v", *objeto.Key, err)
+			return objetosEliminados, fmt.Errorf("error listando objetos en S3: %w", err)
 		}
-		objetosEliminados++
-	}
-
-	// Si hay más objetos (paginación), continuar
-	for resultado.IsTruncated != nil && *resultado.IsTruncated {
-		listInput.ContinuationToken = resultado.NextContinuationToken
-		resultado, err = clienteS3.ListObjectsV2(ctx, listInput)
-		if err != nil {
-			return objetosEliminados, fmt.Errorf("error listando más objetos en S3: %v", err)
-		}
-
-		for _, objeto := range resultado.Contents {
-			_, err := clienteS3.DeleteObject(ctx, &s3.DeleteObjectInput{
-				Bucket: aws.String(configuracionS3.Bucket),
-				Key:    objeto.Key,
-			})
-			if err != nil {
-				return objetosEliminados, fmt.Errorf("error eliminando objeto %s: %v", *objeto.Key, err)
+		for _, objeto := range pagina.Contents {
+			if err := me.borrarObjetoS3(objeto.Key); err != nil {
+				return objetosEliminados, fmt.Errorf("error eliminando objeto %s: %w", aws.ToString(objeto.Key), err)
 			}
 			objetosEliminados++
 		}
+		if !aws.ToBool(pagina.IsTruncated) {
+			return objetosEliminados, nil
+		}
+		entrada.ContinuationToken = pagina.NextContinuationToken
 	}
+}
 
-	return objetosEliminados, nil
+func (me *GestorBorde) listarObjetosS3(entrada *s3.ListObjectsV2Input) (*s3.ListObjectsV2Output, error) {
+	ctx, cancelar := me.contextoS3()
+	defer cancelar()
+	return me.clienteS3.ListObjectsV2(ctx, entrada)
+}
+
+func (me *GestorBorde) borrarObjetoS3(clave *string) error {
+	ctx, cancelar := me.contextoS3()
+	defer cancelar()
+	_, err := me.clienteS3.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket: aws.String(me.configS3.Bucket),
+		Key:    clave,
+	})
+	return err
 }
 
 // procesarEliminacionesPendientes procesa todas las eliminaciones pendientes de S3.
-// El catálogo lo sube quien llama: el aviso inmediato o el ciclo de reintento.
+// El catálogo lo sube quien llama (sincronizarCatalogo).
 func (me *GestorBorde) procesarEliminacionesPendientes() error {
-	// Verificar si el gestor está cerrando
-	select {
-	case <-me.finalizado:
-		return nil // Gestor cerrando, no procesar
-	default:
-	}
-
-	if clienteS3 == nil {
-		return nil // Sin S3, nada que procesar
+	if me.clienteS3 == nil || me.cerrando() {
+		return nil
 	}
 
 	pendientes, err := me.cargarEliminacionesPendientes()
@@ -406,6 +465,12 @@ func (me *GestorBorde) procesarEliminacionesPendientes() error {
 	fallidos := 0
 
 	for _, pendiente := range pendientes {
+		// EliminarSerie guarda el pendiente antes de borrar localmente. Si la
+		// serie todavía existe, esa eliminación no terminó: no tocar sus datos.
+		if me.serieVigente(pendiente.Path, pendiente.SerieId) {
+			continue
+		}
+
 		// Intentar eliminar de S3
 		objetosEliminados, err := me.eliminarSerieDeS3(pendiente.SerieId)
 
@@ -418,6 +483,9 @@ func (me *GestorBorde) procesarEliminacionesPendientes() error {
 			log.Printf("Intento %d fallido para eliminar serie %s (ID: %d) de S3: %v",
 				pendiente.Intentos, pendiente.Path, pendiente.SerieId, err)
 			fallidos++
+			if s3SinRespuesta(err) {
+				break // los demás se reintentan en la próxima vuelta
+			}
 		} else {
 			// Éxito: eliminar de la cola de pendientes
 			if err := me.eliminarPendienteCompletado(pendiente.SerieId); err != nil {

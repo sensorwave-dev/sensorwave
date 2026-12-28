@@ -5,21 +5,15 @@ import (
 	"strings"
 
 	mochi "github.com/mochi-mqtt/server/v2"
-	"github.com/mochi-mqtt/server/v2/hooks/auth"
 	"github.com/mochi-mqtt/server/v2/packets"
 	"github.com/sensorwave-dev/sensorwave/middleware"
 )
 
 const LOG_MQTT = "MQTT"
 
-// brokerMQTT es el broker MQTT embebido (mochi-mqtt). Reemplaza la dependencia
-// de un broker externo (mosquitto, etc.). El middleware actúa como broker y a la
-// vez popula el fanout a los otros protocolos desde un hook OnPublish en proceso,
-// eliminando el roundtrip TCP y el hack de mensaje rebotado.
-var brokerMQTT *mochi.Server
-
-// hookMQTTOptions contiene la configuración del hook de SensorWave.
-type hookMQTTOptions struct{}
+// El broker MQTT embebido (mochi-mqtt) es Servidor.broker y se crea en Nuevo
+// (servidor.go). El middleware actúa como broker y a la vez alimenta el
+// reenvío a los otros protocolos desde un hook OnPublish en proceso.
 
 // hookMQTT implementa el hook OnPublish del broker embebido.
 // Se invoca en proceso por cada PUBLISH de un cliente MQTT externo. Si el
@@ -28,12 +22,14 @@ type hookMQTTOptions struct{}
 // el hook se omite: el broker entregará a los suscriptores MQTT sin re-fanout.
 type hookMQTT struct {
 	mochi.HookBase
+	s *Servidor
 }
 
 func (h *hookMQTT) ID() string { return "sensorwave-mqtt" }
 
 func (h *hookMQTT) Provides(b byte) bool {
-	return b == mochi.OnPublish || b == mochi.OnSubscribe || b == mochi.OnUnsubscribe
+	return b == mochi.OnPublish || b == mochi.OnSubscribe || b == mochi.OnUnsubscribe ||
+		b == mochi.OnSessionEstablish // sesiones_mqtt.go
 }
 
 // OnPublish maneja los PUBLISHes entrantes de clientes externos.
@@ -54,35 +50,39 @@ func (h *hookMQTT) OnPublish(cl *mochi.Client, pk packets.Packet) (packets.Packe
 
 	topicoMQTT, err := middleware.NormalizarYValidarTopico(pk.TopicName, false)
 	if err != nil {
-		loggerPrint(LOG_MQTT, "Error - Tópico inválido: %v", pk.TopicName)
+		h.s.logf(LOG_MQTT, "Error - Tópico inválido: %v", pk.TopicName)
+		return pk, packets.ErrRejectPacket
+	}
+	if middleware.EsTopicoControl(topicoMQTT) {
+		h.s.logf(LOG_MQTT, "Error - Publicación en tópico de control no permitida a clientes externos: %s", pk.TopicName)
 		return pk, packets.ErrRejectPacket
 	}
 
 	var mensaje Mensaje
 	if err := json.Unmarshal(pk.Payload, &mensaje); err != nil {
-		loggerPrint(LOG_MQTT, "Error - No se pudo procesar el cuerpo: %v", err)
+		h.s.logf(LOG_MQTT, "Error - No se pudo procesar el cuerpo: %v", err)
 		return pk, packets.ErrRejectPacket
 	}
 	if mensaje.Topico == "" {
-		loggerPrint(LOG_MQTT, "Error - Mensaje sin tópico en body")
+		h.s.logf(LOG_MQTT, "Error - Mensaje sin tópico en body")
 		return pk, packets.ErrRejectPacket
 	}
-	
+
 	mensajeTopico, err := middleware.NormalizarYValidarTopico(mensaje.Topico, false)
 	if err != nil {
-		loggerPrint(LOG_MQTT, "Error - Tópico en body inválido: %v", mensaje.Topico)
+		h.s.logf(LOG_MQTT, "Error - Tópico en body inválido: %v", mensaje.Topico)
 		return pk, packets.ErrRejectPacket
 	}
 	if err := validarQoS(mensaje); err != nil {
-		loggerPrint(LOG_MQTT, "Error - QoS inválido: %v", err)
+		h.s.logf(LOG_MQTT, "Error - QoS inválido: %v", err)
 		return pk, packets.ErrRejectPacket
 	}
 	if err := validarTamanoPayload(mensaje); err != nil {
-		loggerPrint(LOG_MQTT, "Error - Payload demasiado grande: %v", err)
+		h.s.logf(LOG_MQTT, "Error - Payload demasiado grande: %v", err)
 		return pk, packets.ErrRejectPacket
 	}
 	if mensajeTopico != topicoMQTT {
-		loggerPrint(LOG_MQTT, "Error - Tópico MQTT y body no coincieren: %s != %s", topicoMQTT, mensajeTopico)
+		h.s.logf(LOG_MQTT, "Error - Tópico MQTT y body no coincieren: %s != %s", topicoMQTT, mensajeTopico)
 		return pk, packets.ErrRejectPacket
 	}
 	// Canonizamos el topic del paquete para que el broker rutee a suscriptores
@@ -100,8 +100,7 @@ func (h *hookMQTT) OnPublish(cl *mochi.Client, pk packets.Packet) (packets.Packe
 			// Plano de control: no fanout a HTTP/CoAP.
 			return pk, nil
 		}
-		go enviarCoAP(LOG_MQTT, mensaje)
-		go enviarHTTP(LOG_MQTT, mensaje)
+		h.s.distribuir(LOG_MQTT, mensaje, true, true, false)
 	}
 
 	return pk, nil
@@ -124,12 +123,12 @@ func (h *hookMQTT) OnSubscribe(cl *mochi.Client, pk packets.Packet) packets.Pack
 		}
 		canon, err := middleware.NormalizarYValidarTopico(filtro, true)
 		if err != nil {
-			loggerPrint(LOG_MQTT, "Error - Filtro de suscripción inválido: %s", filtro)
+			h.s.logf(LOG_MQTT, "Error - Filtro de suscripción inválido: %s", filtro)
 			pk.Filters[i].Filter = ""
 			continue
 		}
 		if middleware.EsTopicoControl(canon) {
-			loggerPrint(LOG_MQTT, "Error - Filtro de control no permitido en suscripción MQTT externa: %s", filtro)
+			h.s.logf(LOG_MQTT, "Error - Filtro de control no permitido en suscripción MQTT externa: %s", filtro)
 			pk.Filters[i].Filter = ""
 			continue
 		}
@@ -157,37 +156,4 @@ func (h *hookMQTT) OnUnsubscribe(cl *mochi.Client, pk packets.Packet) packets.Pa
 		pk.Filters[i].Filter = canon
 	}
 	return pk
-}
-
-// IniciarMQTT arranca el broker MQTT embebido en el puerto indicado.
-// A diferencia de la implementación anterior (cliente paho contra un broker
-// externo), ahora el middleware es el broker: los dispositivos MQTT se conectan
-// directamente a este proceso.
-func IniciarMQTT(puerto string) {
-	brokerMQTT = mochi.New(&mochi.Options{
-		InlineClient: true, // habilita server.Publish/Subscribe para egress in-process.
-	})
-
-	// Por defecto mochi rechaza todas las conexiones; permitir todas.
-	if err := brokerMQTT.AddHook(new(auth.AllowHook), nil); err != nil {
-		loggerFatal(LOG_MQTT, "Error - No se pudo agregar hook de auth: %v", err)
-	}
-
-	// Hook de SensorWave: fanout a HTTP/CoAP + control de PUBACK.
-	if err := brokerMQTT.AddHook(new(hookMQTT), hookMQTTOptions{}); err != nil {
-		loggerFatal(LOG_MQTT, "Error - No se pudo agregar hook de publish: %v", err)
-	}
-
-	tcp := newTCPNoDelay("sensorwave-tcp", ":"+puerto)
-	if err := brokerMQTT.AddListener(tcp); err != nil {
-		loggerFatal(LOG_MQTT, "Error - No se pudo agregar listener TCP: %v", err)
-	}
-
-	loggerPrint(LOG_MQTT, "Servidor iniciado - Broker embebido en puerto: %s", puerto)
-
-	go func() {
-		if err := brokerMQTT.Serve(); err != nil {
-			loggerFatal(LOG_MQTT, "Error - No se pudo iniciar el broker: %v", err)
-		}
-	}()
 }

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -20,9 +21,16 @@ import (
 var _ almacen.Almacen = (*motor)(nil)
 
 const (
-	claveNodoID   = "nodo_id"
-	claveTagsNodo = "tags"
-	claveContador = "contador"
+	claveNodoID      = "nodo_id"
+	claveTagsNodo    = "tags"
+	claveContador    = "contador"
+	claveEstadoMotor = "motor_reglas"
+	claveSecuencia   = "secuencia_bloques"
+
+	// claveSincronizacion existe solo para que Sincronizar tenga algo que
+	// escribir; su valor no se lee.
+	claveSincronizacion = "sincronizacion"
+
 	nombreArchivo = "sensorwave.db"
 )
 
@@ -37,8 +45,9 @@ CREATE TABLE IF NOT EXISTS bloques (
 	serie_id INTEGER NOT NULL,
 	inicio INTEGER NOT NULL,
 	fin INTEGER NOT NULL,
+	seq INTEGER NOT NULL,
 	datos BLOB NOT NULL,
-	PRIMARY KEY (serie_id, inicio, fin)
+	PRIMARY KEY (serie_id, inicio, fin, seq)
 );
 CREATE TABLE IF NOT EXISTS series (
 	path TEXT PRIMARY KEY,
@@ -61,7 +70,17 @@ CREATE TABLE IF NOT EXISTS pendientes (
 type motor struct {
 	db *sql.DB
 	mu sync.Mutex
+
+	// seq es la última secuencia de bloque asignada (N20). La protege mu.
+	seq int64
 }
+
+// escaparRuta prepara una ruta para usarla en una dirección "file:" de SQLite
+// (https://www.sqlite.org/uri.html): sin esto, '#' corta la ruta, '?' empieza
+// las opciones y %HH se decodifica, y se abre otro archivo (N28). No se usa
+// url.URL porque escribe las rutas relativas como "file://carpeta/...", y
+// SQLite toma la carpeta como un servidor.
+var escaparRuta = strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23")
 
 // Abrir crea el directorio y abre sensorwave.db adentro.
 // journal_mode=WAL y synchronous=FULL.
@@ -70,7 +89,7 @@ func Abrir(ruta string) (almacen.Almacen, error) {
 		return nil, err
 	}
 	archivo := filepath.Join(ruta, nombreArchivo)
-	dsn := "file:" + archivo + "?_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"
+	dsn := "file:" + escaparRuta.Replace(archivo) + "?_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -80,7 +99,16 @@ func Abrir(ruta string) (almacen.Almacen, error) {
 		db.Close()
 		return nil, err
 	}
-	return &motor{db: db}, nil
+	m := &motor{db: db}
+	valor, ok, err := m.obtenerNodo(claveSecuencia)
+	if err == nil && ok {
+		m.seq, err = strconv.ParseInt(string(valor), 10, 64)
+	}
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("secuencia de bloques: %w", err)
+	}
+	return m, nil
 }
 
 func preparar(db *sql.DB) error {
@@ -98,18 +126,57 @@ func preparar(db *sql.DB) error {
 	if sincro != 2 {
 		return fmt.Errorf("synchronous=%d", sincro)
 	}
-	_, err := db.Exec(esquema)
-	return err
+	if _, err := db.Exec(esquema); err != nil {
+		return err
+	}
+	// Una base anterior a N20 tiene la tabla de bloques sin secuencia y no se
+	// migra: los datos de esa época eran de prueba.
+	var columnas int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('bloques') WHERE name = 'seq'`).Scan(&columnas); err != nil {
+		return err
+	}
+	if columnas == 0 {
+		return errors.New("la base tiene el formato anterior de bloques (sin secuencia): bórrela para empezar de nuevo")
+	}
+	return nil
 }
 
-func (m *motor) AgregarPunto(p almacen.Punto) error {
+func (m *motor) AgregarPunto(p almacen.Punto, forzar bool) (nuevo bool, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	_, err := m.db.Exec(
+	var existe int
+	err = m.db.QueryRow(
+		`SELECT COUNT(*) FROM ingesta WHERE serie_id = ? AND tiempo = ?`,
+		p.SerieID, p.Tiempo,
+	).Scan(&existe)
+	if err != nil {
+		return false, err
+	}
+	if !forzar {
+		// En WAL, NORMAL no fuerza cada transacción. Todo lo demás se escribe
+		// en FULL, así que se vuelve a FULL antes de soltar m.mu.
+		if _, err := m.db.Exec(`PRAGMA synchronous = NORMAL`); err != nil {
+			return false, err
+		}
+		defer func() {
+			if _, errFull := m.db.Exec(`PRAGMA synchronous = FULL`); errFull != nil && err == nil {
+				nuevo, err = false, errFull
+			}
+		}()
+	}
+	if _, err := m.db.Exec(
 		`INSERT OR REPLACE INTO ingesta (serie_id, tiempo, datos) VALUES (?, ?, ?)`,
 		p.SerieID, p.Tiempo, p.Datos,
-	)
-	return err
+	); err != nil {
+		return false, err
+	}
+	return existe == 0, nil
+}
+
+// Sincronizar confirma una transacción mínima en FULL: fuerza el WAL entero, y
+// con él los puntos anteriores.
+func (m *motor) Sincronizar() error {
+	return m.guardarNodo(claveSincronizacion, []byte{1})
 }
 
 func (m *motor) PuntosIngestaAntiguos(serieID, n int) ([]almacen.Punto, error) {
@@ -164,11 +231,11 @@ func (m *motor) UltimoPunto(serieID int) (almacen.Punto, bool, error) {
 	return almacen.Punto{SerieID: serieID, Tiempo: tiempo, Datos: slices.Clone(datos)}, true, nil
 }
 
-func (m *motor) CerrarBloque(b almacen.Bloque, tiempos []int64) error {
+func (m *motor) CerrarBloque(b almacen.Bloque, tiempos []int64) (int64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, err := m.db.Exec("BEGIN IMMEDIATE"); err != nil {
-		return err
+		return 0, err
 	}
 	cerrado := false
 	defer func() {
@@ -176,13 +243,23 @@ func (m *motor) CerrarBloque(b almacen.Bloque, tiempos []int64) error {
 			m.db.Exec("ROLLBACK")
 		}
 	}()
+	var seq int64
 	if len(b.Datos) > 0 {
+		// La secuencia y el bloque se escriben en la misma transacción.
+		seq = m.seq + 1
 		_, err := m.db.Exec(
-			`INSERT OR REPLACE INTO bloques (serie_id, inicio, fin, datos) VALUES (?, ?, ?, ?)`,
-			b.SerieID, b.Inicio, b.Fin, b.Datos,
+			`INSERT INTO bloques (serie_id, inicio, fin, seq, datos) VALUES (?, ?, ?, ?, ?)`,
+			b.SerieID, b.Inicio, b.Fin, seq, b.Datos,
 		)
 		if err != nil {
-			return err
+			return 0, err
+		}
+		_, err = m.db.Exec(
+			`INSERT OR REPLACE INTO nodo (clave, valor) VALUES (?, ?)`,
+			claveSecuencia, strconv.AppendInt(nil, seq, 10),
+		)
+		if err != nil {
+			return 0, err
 		}
 	}
 	if len(tiempos) > 0 {
@@ -192,21 +269,24 @@ func (m *motor) CerrarBloque(b almacen.Bloque, tiempos []int64) error {
 			args = append(args, tiempo)
 		}
 		if _, err := m.db.Exec(borrarTiempos(len(tiempos)), args...); err != nil {
-			return err
+			return 0, err
 		}
 	}
 	if _, err := m.db.Exec("COMMIT"); err != nil {
-		return err
+		return 0, err
 	}
 	cerrado = true
-	return nil
+	if seq > 0 {
+		m.seq = seq
+	}
+	return seq, nil
 }
 
 func (m *motor) BloquesEnRango(serieID int, desde, hasta int64) (almacen.IterBloques, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	filas, err := m.db.Query(
-		`SELECT inicio, fin, datos FROM bloques WHERE serie_id = ? AND inicio <= ? AND fin >= ? ORDER BY inicio`,
+		`SELECT inicio, fin, seq, datos FROM bloques WHERE serie_id = ? AND inicio <= ? AND fin >= ? ORDER BY inicio, fin, seq`,
 		serieID, hasta, desde,
 	)
 	if err != nil {
@@ -215,15 +295,16 @@ func (m *motor) BloquesEnRango(serieID int, desde, hasta int64) (almacen.IterBlo
 	defer filas.Close()
 	var bloques []almacen.Bloque
 	for filas.Next() {
-		var inicio, fin int64
+		var inicio, fin, seq int64
 		var datos []byte
-		if err := filas.Scan(&inicio, &fin, &datos); err != nil {
+		if err := filas.Scan(&inicio, &fin, &seq, &datos); err != nil {
 			return nil, err
 		}
 		bloques = append(bloques, almacen.Bloque{
 			SerieID: serieID,
 			Inicio:  inicio,
 			Fin:     fin,
+			Seq:     seq,
 			Datos:   slices.Clone(datos),
 		})
 	}
@@ -233,12 +314,51 @@ func (m *motor) BloquesEnRango(serieID int, desde, hasta int64) (almacen.IterBlo
 	return almacen.NuevosBloques(bloques), nil
 }
 
-func (m *motor) BorrarBloque(serieID int, inicio, fin int64) error {
+func (m *motor) InfoBloques(serieID int) ([]almacen.InfoBloque, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	filas, err := m.db.Query(
+		`SELECT inicio, fin, seq, length(datos) FROM bloques WHERE serie_id = ? ORDER BY inicio, fin, seq`,
+		serieID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer filas.Close()
+	var infos []almacen.InfoBloque
+	for filas.Next() {
+		var info almacen.InfoBloque
+		if err := filas.Scan(&info.Inicio, &info.Fin, &info.Seq, &info.Tamaño); err != nil {
+			return nil, err
+		}
+		infos = append(infos, info)
+	}
+	return infos, filas.Err()
+}
+
+func (m *motor) ObtenerBloque(serieID int, inicio, fin, seq int64) ([]byte, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var datos []byte
+	err := m.db.QueryRow(
+		`SELECT datos FROM bloques WHERE serie_id = ? AND inicio = ? AND fin = ? AND seq = ?`,
+		serieID, inicio, fin, seq,
+	).Scan(&datos)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return slices.Clone(datos), true, nil
+}
+
+func (m *motor) BorrarBloque(serieID int, inicio, fin, seq int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	_, err := m.db.Exec(
-		`DELETE FROM bloques WHERE serie_id = ? AND inicio = ? AND fin = ?`,
-		serieID, inicio, fin,
+		`DELETE FROM bloques WHERE serie_id = ? AND inicio = ? AND fin = ? AND seq = ?`,
+		serieID, inicio, fin, seq,
 	)
 	return err
 }
@@ -345,6 +465,14 @@ func (m *motor) GuardarContador(valor []byte) error {
 
 func (m *motor) ObtenerContador() ([]byte, bool, error) {
 	return m.obtenerNodo(claveContador)
+}
+
+func (m *motor) GuardarEstadoMotor(valor []byte) error {
+	return m.guardarNodo(claveEstadoMotor, valor)
+}
+
+func (m *motor) ObtenerEstadoMotor() ([]byte, bool, error) {
+	return m.obtenerNodo(claveEstadoMotor)
 }
 
 func (m *motor) GuardarPendiente(serieID int, valor []byte) error {

@@ -350,8 +350,8 @@ func TestCrearClienteS3_EndpointHTTPS(t *testing.T) {
 
 // TestGenerarClaveS3Datos verifica generación de clave S3
 func TestGenerarClaveS3Datos(t *testing.T) {
-	clave := GenerarClaveS3Datos("nodo-001", 1, 1000, 2000)
-	esperado := "nodo-001/0000000001_00000000000000001000_00000000000000002000"
+	clave := GenerarClaveS3Datos("nodo-001", 1, 1000, 2000, 7)
+	esperado := "nodo-001/0000000001_00000000000000002000_00000000000000001000_00000000000000000007"
 	if clave != esperado {
 		t.Errorf("Clave incorrecta: esperada '%s', obtenida '%s'", esperado, clave)
 	}
@@ -360,8 +360,8 @@ func TestGenerarClaveS3Datos(t *testing.T) {
 
 // TestGenerarClaveS3Datos_SerieGrande verifica con valores grandes
 func TestGenerarClaveS3Datos_SerieGrande(t *testing.T) {
-	clave := GenerarClaveS3Datos("nodo-001", 999999999, 1704067200000000000, 1704153600000000000)
-	esperado := "nodo-001/0999999999_01704067200000000000_01704153600000000000"
+	clave := GenerarClaveS3Datos("nodo-001", 999999999, 1704067200000000000, 1704153600000000000, 42)
+	esperado := "nodo-001/0999999999_01704153600000000000_01704067200000000000_00000000000000000042"
 	if clave != esperado {
 		t.Errorf("Clave incorrecta: esperada '%s', obtenida '%s'", esperado, clave)
 	}
@@ -390,8 +390,8 @@ func TestGenerarPrefijoS3Serie_SerieGrande(t *testing.T) {
 
 // TestParsearClaveS3Datos_Valida verifica parsing correcto
 func TestParsearClaveS3Datos_Valida(t *testing.T) {
-	clave := "nodo-001/0000000001_00000000000000001000_00000000000000002000"
-	serieId, tiempoInicio, tiempoFin, err := ParsearClaveS3Datos(clave)
+	clave := "nodo-001/0000000001_00000000000000002000_00000000000000001000_00000000000000000007"
+	serieId, tiempoInicio, tiempoFin, seq, err := ParsearClaveS3Datos(clave)
 	if err != nil {
 		t.Errorf("No se esperaba error: %v", err)
 	}
@@ -404,13 +404,16 @@ func TestParsearClaveS3Datos_Valida(t *testing.T) {
 	if tiempoFin != 2000 {
 		t.Errorf("TiempoFin incorrecto: esperado 2000, obtenido %d", tiempoFin)
 	}
+	if seq != 7 {
+		t.Errorf("Seq incorrecta: esperada 7, obtenida %d", seq)
+	}
 	t.Log("✓ ParsearClaveS3Datos parsea correctamente")
 }
 
 // TestParsearClaveS3Datos_ValoresGrandes verifica parsing de valores grandes
 func TestParsearClaveS3Datos_ValoresGrandes(t *testing.T) {
-	clave := "nodo-001/0999999999_01704067200000000000_01704153600000000000"
-	serieId, tiempoInicio, tiempoFin, err := ParsearClaveS3Datos(clave)
+	clave := "nodo-001/0999999999_01704153600000000000_01704067200000000000_00000000000000000042"
+	serieId, tiempoInicio, tiempoFin, seq, err := ParsearClaveS3Datos(clave)
 	if err != nil {
 		t.Errorf("No se esperaba error: %v", err)
 	}
@@ -423,6 +426,9 @@ func TestParsearClaveS3Datos_ValoresGrandes(t *testing.T) {
 	if tiempoFin != 1704153600000000000 {
 		t.Errorf("TiempoFin incorrecto: esperado 1704153600000000000, obtenido %d", tiempoFin)
 	}
+	if seq != 42 {
+		t.Errorf("Seq incorrecta: esperada 42, obtenida %d", seq)
+	}
 	t.Log("✓ ParsearClaveS3Datos parsea valores grandes correctamente")
 }
 
@@ -434,9 +440,12 @@ func TestParsearClaveS3Datos_FormatoInvalido(t *testing.T) {
 		"1000_2000",                          // sin nodoID
 		"nodo-001/invalido",                  // sin tiempos
 		"nodo-001/0000000001_1000",           // solo 2 componentes
+		"nodo-001/0000000001_00000000000000001000_00000000000000002000",                      // sin secuencia (anterior a N20)
+		"nodo-001/0000000001_00000000000000002000_00000000000000001000_x",                    // secuencia inválida
+		"nodo-001/0000000001_00000000000000001000_00000000000000002000_00000000000000000007", // empieza por el inicio (anterior a 57)
 	}
 	for _, clave := range casos {
-		_, _, _, err := ParsearClaveS3Datos(clave)
+		_, _, _, _, err := ParsearClaveS3Datos(clave)
 		if err == nil {
 			t.Errorf("Se esperaba error para clave '%s'", clave)
 		}
@@ -446,12 +455,12 @@ func TestParsearClaveS3Datos_FormatoInvalido(t *testing.T) {
 
 // TestParsearClaveS3Datos_Ceros verifica parsing de valores cero
 func TestParsearClaveS3Datos_Ceros(t *testing.T) {
-	clave := "nodo-001/0000000000_00000000000000000000_00000000000000000000"
-	serieId, tiempoInicio, tiempoFin, err := ParsearClaveS3Datos(clave)
+	clave := "nodo-001/0000000000_00000000000000000000_00000000000000000000_00000000000000000000"
+	serieId, tiempoInicio, tiempoFin, seq, err := ParsearClaveS3Datos(clave)
 	if err != nil {
 		t.Errorf("No se esperaba error: %v", err)
 	}
-	if serieId != 0 || tiempoInicio != 0 || tiempoFin != 0 {
+	if serieId != 0 || tiempoInicio != 0 || tiempoFin != 0 || seq != 0 {
 		t.Errorf("Valores incorrectos: serieId=%d, inicio=%d, fin=%d", serieId, tiempoInicio, tiempoFin)
 	}
 	t.Log("✓ ParsearClaveS3Datos maneja valores cero correctamente")

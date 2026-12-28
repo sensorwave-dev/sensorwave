@@ -1,8 +1,6 @@
 package servidor
 
 import (
-	"io"
-	"log"
 	"net"
 	"strconv"
 	"testing"
@@ -10,10 +8,6 @@ import (
 
 	"github.com/sensorwave-dev/sensorwave/middleware/cliente_mqtt"
 )
-
-func init() {
-	log.SetOutput(io.Discard)
-}
 
 // puertoLibre devuelve un puerto TCP libre en localhost.
 func puertoLibre(t *testing.T) string {
@@ -27,21 +21,12 @@ func puertoLibre(t *testing.T) string {
 	return strconv.Itoa(addr.Port)
 }
 
-// iniciarBrokerTest arranca el broker embebido en un puerto libre y registra
-// su cierre en t.Cleanup.
+// iniciarBrokerTest arranca un servidor con solo MQTT en un puerto libre; se
+// cierra en t.Cleanup.
 func iniciarBrokerTest(t *testing.T) string {
 	t.Helper()
-	puerto := puertoLibre(t)
-	IniciarMQTT(puerto)
-	t.Cleanup(func() {
-		if brokerMQTT != nil {
-			_ = brokerMQTT.Close()
-			brokerMQTT = nil
-		}
-	})
-	// Dar tiempo al goroutine de Serve() a enlazar el listener.
-	time.Sleep(100 * time.Millisecond)
-	return puerto
+	s := iniciarServidorTest(t, Config{MQTT: local()})
+	return puertoDe(t, s, ProtocoloMQTT)
 }
 
 // conectarClienteMQTT conecta un cliente implementado (cliente_mqtt) al broker

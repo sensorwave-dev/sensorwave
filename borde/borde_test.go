@@ -219,23 +219,35 @@ func TestCoincidePath_Exacto(t *testing.T) {
 	t.Log("✓ matchPath funciona con coincidencia exacta")
 }
 
-// TestCoincidePath_Wildcard verifica wildcards
+// TestCoincidePath_Wildcard verifica los comodines MQTT (+ un nivel, # varios niveles al final)
 func TestCoincidePath_Wildcard(t *testing.T) {
-	// Wildcard total
-	assert.True(t, tipos.CoincidePath("cualquier/cosa", "*"))
+	// # solo coincide con todo
+	assert.True(t, tipos.CoincidePath("cualquier/cosa", "#"))
 
-	// Wildcard parcial
-	assert.True(t, tipos.CoincidePath("dispositivo_001/temperatura", "dispositivo_001/*"))
-	assert.True(t, tipos.CoincidePath("dispositivo_001/temperatura", "*/temperatura"))
+	// + un nivel, # al final
+	assert.True(t, tipos.CoincidePath("dispositivo_001/temperatura", "dispositivo_001/#"))
+	assert.True(t, tipos.CoincidePath("dispositivo_001/temperatura", "+/temperatura"))
 
 	// No coincide (dispositivo diferente)
-	assert.False(t, tipos.CoincidePath("dispositivo_001/temperatura", "dispositivo_002/*"))
+	assert.False(t, tipos.CoincidePath("dispositivo_001/temperatura", "dispositivo_002/#"))
 
-	// Wildcard al final ahora coincide con múltiples niveles
-	assert.True(t, tipos.CoincidePath("dispositivo_001/temperatura/extra", "dispositivo_001/*"))
-	assert.True(t, tipos.CoincidePath("nodo/dispositivo/sensor", "nodo/*"))
+	// # coincide con múltiples niveles y con el padre (MQTT 4.7.1.2)
+	assert.True(t, tipos.CoincidePath("dispositivo_001/temperatura/extra", "dispositivo_001/#"))
+	assert.True(t, tipos.CoincidePath("nodo/dispositivo/sensor", "nodo/#"))
+	assert.True(t, tipos.CoincidePath("nodo", "nodo/#"))
 
-	t.Log("✓ matchPath funciona con wildcards")
+	// + cubre exactamente un nivel
+	assert.False(t, tipos.CoincidePath("a/b/temperatura", "+/temperatura"))
+	assert.False(t, tipos.CoincidePath("nodo", "nodo/+"))
+
+	// Una variable {nombre} se comporta como +
+	assert.True(t, tipos.CoincidePath("zona1/esp32/humedad", "{zona}/+/humedad"))
+
+	// Los comodines iniciales no alcanzan a las series del sistema
+	assert.False(t, tipos.CoincidePath("swctl/reglas/r1/estado", "#"))
+	assert.True(t, tipos.CoincidePath("swctl/reglas/r1/estado", "swctl/#"))
+
+	t.Log("✓ CoincidePath funciona con + y #")
 }
 
 // TestCoincidePath_LongitudDiferente verifica paths con diferente longitud
@@ -245,26 +257,18 @@ func TestCoincidePath_LongitudDiferente(t *testing.T) {
 	t.Log("✓ matchPath maneja longitudes diferentes")
 }
 
-// TestCoincidePath_WildcardParcial verifica wildcard parcial en segmento
-func TestCoincidePath_WildcardParcial(t *testing.T) {
-	// Wildcard parcial al inicio del segmento (wildcard al final = múltiples niveles)
-	assert.True(t, tipos.CoincidePath("dispositivo1/temp", "dispositivo*/*"))
-	assert.True(t, tipos.CoincidePath("dispositivo10/temp", "dispositivo*/*"))
-	assert.True(t, tipos.CoincidePath("dispositivo123/humedad", "dispositivo*/*"))
-
-	// Wildcard al final también coincide con múltiples niveles
-	assert.True(t, tipos.CoincidePath("dispositivo1/temp/extra", "dispositivo*/*"))
-	assert.True(t, tipos.CoincidePath("dispositivo123/humedad/nivel2/nivel3", "dispositivo*/*"))
-
-	// Wildcard parcial en múltiples segmentos
-	assert.True(t, tipos.CoincidePath("dispositivo1/temperatura", "dispositivo*/temp*"))
-	assert.True(t, tipos.CoincidePath("sensor_abc/valor_xyz", "sensor_*/valor_*"))
-
-	// No coincide con prefijo diferente
-	assert.False(t, tipos.CoincidePath("sensor1/temp", "dispositivo*/*"))
-	assert.False(t, tipos.CoincidePath("dev1/temp", "dispositivo*/*"))
-
-	t.Log("✓ CoincidePath funciona con wildcard parcial")
+// TestCoincidePath_SinGlob verifica que '*', '?' y '[' ya no son comodines
+func TestCoincidePath_SinGlob(t *testing.T) {
+	assert.False(t, tipos.CoincidePath("dispositivo1/temp", "dispositivo*/*"))
+	assert.False(t, tipos.CoincidePath("sensor_abc/valor_xyz", "sensor_*/valor_*"))
+	assert.False(t, tipos.CoincidePath("sensor1/temp", "sensor?/temp"))
+	assert.False(t, tipos.CoincidePath("sensor1/temp", "sensor[0-9]/temp"))
+	assert.ErrorIs(t, tipos.ValidarPatron("sensor/*/temp"), tipos.ErrComodinNoSoportado)
+	assert.Error(t, tipos.ValidarPatron("sensor/#/temp"), "# solo puede ir al final")
+	assert.Error(t, tipos.ValidarPatron("sensor/te+mp"), "+ debe ocupar un nivel completo")
+	assert.Error(t, tipos.ValidarPatron("sensor/{zona}x"), "una variable ocupa un nivel completo")
+	assert.Error(t, tipos.ValidarPatron("{z}/{z}"), "una variable no se repite")
+	assert.NoError(t, tipos.ValidarPatron("+/{zona}/sensor/#"))
 }
 
 // ============================================================================
@@ -359,13 +363,7 @@ func TestConvertirAFloat64(t *testing.T) {
 
 // crearMotorReglasTest crea un motor de reglas para testing
 func crearMotorReglasTest() *MotorReglas {
-	return &MotorReglas{
-		reglas:     make(map[string]*Regla),
-		ejecutores: make(map[string]EjecutorAccion),
-		habilitado: true,
-		gestor:     nil,
-		db:         nil,
-	}
+	return nuevoMotorReglasIntegrado(nil, nil)
 }
 
 // TestAplicarOperador_Numericos verifica operadores numéricos
@@ -676,65 +674,17 @@ func TestEvaluarCondicionesRegla_SinCondiciones(t *testing.T) {
 		Condiciones: []Condicion{},
 	}
 
-	assert.False(t, mr.evaluarCondicionesRegla(regla, time.Now()))
-	t.Log("✓ evaluarCondicionesRegla retorna false sin condiciones")
+	assert.Empty(t, mr.evaluarGrupos(regla, time.Now()))
+	t.Log("✓ evaluarGrupos no devuelve grupos sin condiciones")
 }
 
 // ============================================================================
 // TESTS DE CONSULTAS.GO
 // ============================================================================
 
-// TestDeberiaSkipearBloque verifica lógica de skip de bloques
-func TestDeberiaSkipearBloque(t *testing.T) {
-	// Crear un gestor mínimo para probar
-	gestor := &GestorBorde{}
-
-	// Bloque: 1000-2000, Consulta: 1500-2500 (se solapan)
-	assert.False(t, gestor.deberiaOmitirBloque(
-		"datos/0000000001/00000000000000001000_00000000000000002000",
-		1500, 2500))
-
-	// Bloque: 1000-2000, Consulta: 3000-4000 (no se solapan)
-	assert.True(t, gestor.deberiaOmitirBloque(
-		"datos/0000000001/00000000000000001000_00000000000000002000",
-		3000, 4000))
-
-	// Bloque: 3000-4000, Consulta: 1000-2000 (no se solapan)
-	assert.True(t, gestor.deberiaOmitirBloque(
-		"datos/0000000001/00000000000000003000_00000000000000004000",
-		1000, 2000))
-
-	// Formato inválido - no skip por seguridad
-	assert.False(t, gestor.deberiaOmitirBloque("formato/invalido", 1000, 2000))
-
-	t.Log("✓ deberiaOmitirBloque funciona correctamente")
-}
-
 // ============================================================================
 // TESTS DE MIGRACION_DATOS.GO
 // ============================================================================
-
-// TestParsearTiempoFinDeClave verifica parseo de tiempos
-func TestParsearTiempoFinDeClave(t *testing.T) {
-	// Clave válida
-	tiempoFin, err := parsearTiempoFinDeClave("datos/0000000001/00000000000000001000_00000000000000002000")
-	assert.NoError(t, err)
-	assert.Equal(t, int64(2000), tiempoFin)
-
-	// Formato inválido - pocos segmentos
-	_, err = parsearTiempoFinDeClave("datos/0000000001")
-	assert.Error(t, err)
-
-	// Formato inválido - sin underscore
-	_, err = parsearTiempoFinDeClave("datos/0000000001/12345")
-	assert.Error(t, err)
-
-	// Formato inválido - no es número
-	_, err = parsearTiempoFinDeClave("datos/0000000001/abc_def")
-	assert.Error(t, err)
-
-	t.Log("✓ parsearTiempoFinDeClave funciona correctamente")
-}
 
 // ============================================================================
 // TESTS DE REGLAS.GO - SERIALIZACIÓN
@@ -815,12 +765,27 @@ func crearDBTemporal(t *testing.T) almacen.Almacen {
 
 func plantarBloque(t *testing.T, db almacen.Almacen, serieID int, inicio, fin int64, datos []byte) {
 	t.Helper()
-	require.NoError(t, db.CerrarBloque(almacen.Bloque{
+	_, err := db.CerrarBloque(almacen.Bloque{
 		SerieID: serieID,
 		Inicio:  inicio,
 		Fin:     fin,
 		Datos:   datos,
-	}, nil))
+	}, nil)
+	require.NoError(t, err)
+}
+
+// seqDeBloque devuelve la secuencia del bloque con ese inicio y fin.
+func seqDeBloque(t *testing.T, db almacen.Almacen, serieID int, inicio, fin int64) int64 {
+	t.Helper()
+	infos, err := db.InfoBloques(serieID)
+	require.NoError(t, err)
+	for _, info := range infos {
+		if info.Inicio == inicio && info.Fin == fin {
+			return info.Seq
+		}
+	}
+	t.Fatalf("no hay bloque %d–%d en la serie %d", inicio, fin, serieID)
+	return 0
 }
 
 func bloquePresente(t *testing.T, db almacen.Almacen, serieID int, inicio, fin int64) bool {
@@ -870,24 +835,27 @@ func crearGestorBordeParaTest(t *testing.T) *GestorBorde {
 		cache:      &Cache{datos: make(map[string]tipos.Serie)},
 		finalizado: make(chan struct{}),
 		contador:   0,
+		limiteS3:   limiteOperacionS3,
+		avisoS3:    make(chan struct{}, 1),
 	}
+	gestor.contexto, gestor.cancelar = context.WithCancel(context.Background())
+	gestor.local, err = nuevaConfigLocal(Opciones{})
+	require.NoError(t, err)
 
 	// Inicializar motor de reglas
-	gestor.motorReglas = &MotorReglas{
-		reglas:     make(map[string]*Regla),
-		ejecutores: make(map[string]EjecutorAccion),
-		habilitado: true,
-		db:         db,
-		gestor:     gestor,
-	}
+	gestor.motorReglas = nuevoMotorReglasIntegrado(gestor, db)
+	gestor.motorReglas.iniciar()
 
 	t.Cleanup(func() {
 		select {
 		case <-gestor.finalizado:
 			// Ya cerrado
 		default:
+			gestor.motorReglas.detener()
 			close(gestor.finalizado)
 		}
+		gestor.cancelar()
+		gestor.fondo.Wait() // una compactación en curso todavía usa la base
 		db.Cerrar()
 	})
 
@@ -1115,14 +1083,18 @@ func TestListarSeriesPorPath_ConWildcard(t *testing.T) {
 	gestor.cache.mu.Unlock()
 
 	// Buscar con wildcard
-	series, err := gestor.ListarSeriesPorPath("dispositivo_001/*")
+	series, err := gestor.ListarSeriesPorPath("dispositivo_001/#")
 	require.NoError(t, err)
 	assert.Len(t, series, 2)
 
 	// Buscar otro patrón
-	series, err = gestor.ListarSeriesPorPath("*/temperatura")
+	series, err = gestor.ListarSeriesPorPath("+/temperatura")
 	require.NoError(t, err)
 	assert.Len(t, series, 2)
+
+	// '*' ya no es comodín: se rechaza con un mensaje claro
+	_, err = gestor.ListarSeriesPorPath("dispositivo_001/*")
+	assert.ErrorIs(t, err, tipos.ErrComodinNoSoportado)
 
 	t.Log("ListarSeriesPorPath filtra correctamente con wildcards")
 }
@@ -1523,7 +1495,7 @@ func TestConsultarRango_IngestaMasDeDiezMil(t *testing.T) {
 	base := time.Now().UnixNano()
 	total := 10005
 	for i := 0; i < total; i++ {
-		err := gestor.escribirPuntoIngesta(serie.SerieId, tipos.Medicion{
+		_, err := gestor.escribirPuntoIngesta(serie.SerieId, tipos.Medicion{
 			Tiempo: base + int64(i),
 			Valor:  float64(i),
 		})
@@ -1637,11 +1609,6 @@ func TestConsultarUltimoPunto_DesdeDB(t *testing.T) {
 func TestRegistrarEnS3_S3NoConfigurado(t *testing.T) {
 	gestor := crearGestorBordeParaTest(t)
 
-	// Asegurar que clienteS3 es nil
-	clienteOriginal := clienteS3
-	clienteS3 = nil
-	defer func() { clienteS3 = clienteOriginal }()
-
 	err := gestor.registrarEnS3()
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "no está configurado")
@@ -1653,18 +1620,11 @@ func TestRegistrarEnS3_Exitoso(t *testing.T) {
 	gestor := crearGestorBordeParaTest(t)
 
 	// Configurar mock
-	clienteOriginal := clienteS3
-	configOriginal := configuracionS3
-	defer func() {
-		clienteS3 = clienteOriginal
-		configuracionS3 = configOriginal
-	}()
-
 	mockS3 := &mockClienteS3{
 		putObjectOutput: &s3.PutObjectOutput{},
 	}
-	clienteS3 = mockS3
-	configuracionS3 = tipos.ConfiguracionS3{Bucket: "test-bucket"}
+	gestor.clienteS3 = mockS3
+	gestor.configS3 = tipos.ConfiguracionS3{Bucket: "test-bucket"}
 
 	// Agregar series al cache
 	gestor.cache.mu.Lock()
@@ -1682,18 +1642,11 @@ func TestRegistrarEnS3_ErrorPutObject(t *testing.T) {
 	gestor := crearGestorBordeParaTest(t)
 
 	// Configurar mock con error
-	clienteOriginal := clienteS3
-	configOriginal := configuracionS3
-	defer func() {
-		clienteS3 = clienteOriginal
-		configuracionS3 = configOriginal
-	}()
-
 	mockS3 := &mockClienteS3{
 		putObjectErr: assert.AnError,
 	}
-	clienteS3 = mockS3
-	configuracionS3 = tipos.ConfiguracionS3{Bucket: "test-bucket"}
+	gestor.clienteS3 = mockS3
+	gestor.configS3 = tipos.ConfiguracionS3{Bucket: "test-bucket"}
 
 	err := gestor.registrarEnS3()
 	assert.Error(t, err)
@@ -1703,10 +1656,6 @@ func TestRegistrarEnS3_ErrorPutObject(t *testing.T) {
 // TestMigrarPorTiempoAlmacenamiento_S3NoConfigurado verifica error sin S3
 func TestMigrarPorTiempoAlmacenamiento_S3NoConfigurado(t *testing.T) {
 	gestor := crearGestorBordeParaTest(t)
-
-	clienteOriginal := clienteS3
-	clienteS3 = nil
-	defer func() { clienteS3 = clienteOriginal }()
 
 	err := gestor.migrarPorTiempoAlmacenamiento()
 	assert.Error(t, err)
@@ -1719,11 +1668,8 @@ func TestMigrarPorTiempoAlmacenamiento_SinSeriesConTiempo(t *testing.T) {
 	gestor := crearGestorBordeParaTest(t)
 
 	// Configurar mock
-	clienteOriginal := clienteS3
-	defer func() { clienteS3 = clienteOriginal }()
-
 	mockS3 := &mockClienteS3{}
-	clienteS3 = mockS3
+	gestor.clienteS3 = mockS3
 
 	// Agregar serie SIN TiempoAlmacenamiento
 	gestor.cache.mu.Lock()
@@ -1744,18 +1690,11 @@ func TestMigrarPorTiempoAlmacenamiento_MigraBloquesAntiguos(t *testing.T) {
 	gestor := crearGestorBordeParaTest(t)
 
 	// Configurar mock
-	clienteOriginal := clienteS3
-	configOriginal := configuracionS3
-	defer func() {
-		clienteS3 = clienteOriginal
-		configuracionS3 = configOriginal
-	}()
-
 	mockS3 := &mockClienteS3{
 		putObjectOutput: &s3.PutObjectOutput{},
 	}
-	clienteS3 = mockS3
-	configuracionS3 = tipos.ConfiguracionS3{Bucket: "test-bucket"}
+	gestor.clienteS3 = mockS3
+	gestor.configS3 = tipos.ConfiguracionS3{Bucket: "test-bucket"}
 
 	// Serie con tiempo de almacenamiento de 1 hora
 	serie := tipos.Serie{
@@ -1788,16 +1727,9 @@ func TestMigrarPorTiempoAlmacenamiento_MigraBloquesAntiguos(t *testing.T) {
 func TestMigrarPorTiempoAlmacenamiento_FalloPutConservaBloque(t *testing.T) {
 	gestor := crearGestorBordeParaTest(t)
 
-	clienteOriginal := clienteS3
-	configOriginal := configuracionS3
-	defer func() {
-		clienteS3 = clienteOriginal
-		configuracionS3 = configOriginal
-	}()
-
 	mockS3 := &mockClienteS3{putObjectErr: assert.AnError}
-	clienteS3 = mockS3
-	configuracionS3 = tipos.ConfiguracionS3{Bucket: "test-bucket"}
+	gestor.clienteS3 = mockS3
+	gestor.configS3 = tipos.ConfiguracionS3{Bucket: "test-bucket"}
 
 	serie := tipos.Serie{
 		SerieId:              1,
@@ -2048,10 +1980,10 @@ func TestConsultarAgregacion_Patron(t *testing.T) {
 	bloque2 := crearBloqueComprimidoTest(t, series[1], mediciones2)
 	plantarBloque(t, gestor.db, 2, ahora-2000, ahora-1000, bloque2)
 
-	// Consultar con patrón */temp (wildcard como segmento completo)
+	// Consultar con patrón +/temp (un nivel)
 	// Serie 1: promedio 15, Serie 2: promedio 35 (ahora columnar, cada serie tiene su valor)
 	resultado, err := gestor.ConsultarAgregacion(
-		"*/temp",
+		"+/temp",
 		time.Unix(0, ahora-5000),
 		time.Unix(0, ahora),
 		[]tipos.TipoAgregacion{tipos.AgregacionPromedio},
@@ -2071,7 +2003,7 @@ func TestConsultarAgregacion_PatronSinMatch(t *testing.T) {
 	gestor := crearGestorBordeParaTest(t)
 
 	_, err := gestor.ConsultarAgregacion(
-		"inexistente_*/temp",
+		"inexistente/+",
 		time.Now().Add(-time.Hour),
 		time.Now(),
 		[]tipos.TipoAgregacion{tipos.AgregacionPromedio},
@@ -2251,9 +2183,16 @@ func TestResolverSeries_Patron(t *testing.T) {
 	gestor.cache.datos["sensor_01/humedad"] = tipos.Serie{SerieId: 3, Path: "sensor_01/humedad"}
 	gestor.cache.mu.Unlock()
 
-	series, err := gestor.resolverSeries("*/temp")
+	series, err := gestor.resolverSeries("+/temp")
 	require.NoError(t, err)
 	assert.Len(t, series, 2)
+
+	series, err = gestor.resolverSeries("sensor_01/#")
+	require.NoError(t, err)
+	assert.Len(t, series, 2)
+
+	_, err = gestor.resolverSeries("*/temp")
+	assert.ErrorIs(t, err, tipos.ErrComodinNoSoportado, "'*' se rechaza en consultas y reglas")
 	t.Log("resolverSeries resuelve patrón wildcard correctamente")
 }
 
@@ -2399,7 +2338,7 @@ func TestConsultarAgregacion_MultiplesAgregaciones_Wildcard(t *testing.T) {
 	plantarBloque(t, gestor.db, serie2.SerieId, ahora-2000, ahora-1000, bloque2)
 
 	resultado, err := gestor.ConsultarAgregacion(
-		"dispositivo*/temp",
+		"+/temp",
 		time.Unix(0, ahora-3000),
 		time.Unix(0, ahora),
 		[]tipos.TipoAgregacion{tipos.AgregacionMinimo, tipos.AgregacionMaximo},
@@ -2685,24 +2624,17 @@ func TestEliminarSerie_EliminaMultiplesBloques(t *testing.T) {
 	t.Log("EliminarSerie elimina múltiples bloques correctamente")
 }
 
-// TestEliminarSerie_ConS3 verifica que el borrado de S3 se intenta al momento
+// TestEliminarSerie_ConS3 verifica que el borrado de S3 lo hace el ciclo de S3
 func TestEliminarSerie_ConS3(t *testing.T) {
 	gestor := crearGestorBordeParaTest(t)
 
 	// Configurar mock de S3
-	clienteOriginal := clienteS3
-	configOriginal := configuracionS3
-	defer func() {
-		clienteS3 = clienteOriginal
-		configuracionS3 = configOriginal
-	}()
-
 	mockS3 := &mockClienteS3{
 		putObjectOutput:   &s3.PutObjectOutput{},
 		listObjectsOutput: &s3.ListObjectsV2Output{},
 	}
-	clienteS3 = mockS3
-	configuracionS3 = tipos.ConfiguracionS3{Bucket: "test-bucket"}
+	gestor.clienteS3 = mockS3
+	gestor.configS3 = tipos.ConfiguracionS3{Bucket: "test-bucket"}
 
 	// Crear serie
 	err := gestor.CrearSerie(tipos.Serie{
@@ -2718,13 +2650,19 @@ func TestEliminarSerie_ConS3(t *testing.T) {
 	err = gestor.EliminarSerie("sensor/temp")
 	require.NoError(t, err)
 
-	// El borrado de S3 se intenta al momento. Con la lista vacía el pendiente se cierra.
+	// EliminarSerie no usa la red: deja el pendiente y un aviso para el ciclo de S3.
 	pendientes, err := gestor.cargarEliminacionesPendientes()
 	require.NoError(t, err)
-	assert.Empty(t, pendientes)
-	assert.GreaterOrEqual(t, mockS3.putObjectCalls, 2)
+	assert.Len(t, pendientes, 1)
+	assert.Zero(t, mockS3.putObjectCalls)
+	assert.Len(t, gestor.avisoS3, 1)
 
-	t.Log("EliminarSerie informa el catálogo y procesa el borrado de S3 en el acto")
+	// Con la lista vacía el pendiente se cierra.
+	gestor.atenderAvisoS3()
+	pendientes, err = gestor.cargarEliminacionesPendientes()
+	require.NoError(t, err)
+	assert.Empty(t, pendientes)
+	assert.Equal(t, 1, mockS3.putObjectCalls)
 }
 
 // TestEliminarSerie_InsercionDespuesDeEliminar verifica que no se puede insertar después de eliminar
@@ -2899,19 +2837,12 @@ func TestEliminarSerie_GuardaPendienteConS3(t *testing.T) {
 	gestor := crearGestorBordeParaTest(t)
 
 	// Configurar mock de S3
-	clienteOriginal := clienteS3
-	configOriginal := configuracionS3
-	defer func() {
-		clienteS3 = clienteOriginal
-		configuracionS3 = configOriginal
-	}()
-
 	mockS3 := &mockClienteS3{
 		putObjectOutput:   &s3.PutObjectOutput{},
 		listObjectsOutput: &s3.ListObjectsV2Output{}, // Sin objetos
 	}
-	clienteS3 = mockS3
-	configuracionS3 = tipos.ConfiguracionS3{Bucket: "test-bucket"}
+	gestor.clienteS3 = mockS3
+	gestor.configS3 = tipos.ConfiguracionS3{Bucket: "test-bucket"}
 
 	// Crear serie
 	err := gestor.CrearSerie(tipos.Serie{
@@ -2932,13 +2863,9 @@ func TestEliminarSerie_GuardaPendienteConS3(t *testing.T) {
 	err = gestor.EliminarSerie("sensor/temp")
 	require.NoError(t, err)
 
-	// Esperar un momento para que el goroutine procese (best-effort)
-	time.Sleep(100 * time.Millisecond)
+	assert.True(t, pendientePresente(t, gestor.db, serieId))
 
-	// Verificar que se guardó pendiente (o se procesó y eliminó si tuvo éxito)
-	// Como el mock retorna lista vacía, la eliminación es exitosa y el pendiente se elimina
-	// Pero antes de procesar, el pendiente debió existir
-	// Verificamos que la serie fue eliminada localmente
+	// La serie fue eliminada localmente
 	gestor.cache.mu.RLock()
 	_, existe := gestor.cache.datos["sensor/temp"]
 	gestor.cache.mu.RUnlock()
@@ -2950,11 +2877,6 @@ func TestEliminarSerie_GuardaPendienteConS3(t *testing.T) {
 // TestEliminarSerie_SinS3NoPendiente verifica que no guarda pendiente sin S3
 func TestEliminarSerie_SinS3NoPendiente(t *testing.T) {
 	gestor := crearGestorBordeParaTest(t)
-
-	// Asegurar que no hay S3
-	clienteOriginal := clienteS3
-	clienteS3 = nil
-	defer func() { clienteS3 = clienteOriginal }()
 
 	// Crear serie
 	err := gestor.CrearSerie(tipos.Serie{
@@ -2982,10 +2904,6 @@ func TestEliminarSerie_SinS3NoPendiente(t *testing.T) {
 func TestEliminarSerieDeS3_SinS3(t *testing.T) {
 	gestor := crearGestorBordeParaTest(t)
 
-	clienteOriginal := clienteS3
-	clienteS3 = nil
-	defer func() { clienteS3 = clienteOriginal }()
-
 	_, err := gestor.eliminarSerieDeS3(123)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "no está configurado")
@@ -2998,13 +2916,6 @@ func TestEliminarSerieDeS3_Exitoso(t *testing.T) {
 	gestor := crearGestorBordeParaTest(t)
 
 	// Configurar mock con objetos a eliminar
-	clienteOriginal := clienteS3
-	configOriginal := configuracionS3
-	defer func() {
-		clienteS3 = clienteOriginal
-		configuracionS3 = configOriginal
-	}()
-
 	// Simular 3 objetos en S3
 	key1 := aws.String("test-node/0000000001_00000000000000001000_00000000000000002000")
 	key2 := aws.String("test-node/0000000001_00000000000000002000_00000000000000003000")
@@ -3020,8 +2931,8 @@ func TestEliminarSerieDeS3_Exitoso(t *testing.T) {
 		},
 		deleteObjectOutput: &s3.DeleteObjectOutput{},
 	}
-	clienteS3 = mockS3
-	configuracionS3 = tipos.ConfiguracionS3{Bucket: "test-bucket"}
+	gestor.clienteS3 = mockS3
+	gestor.configS3 = tipos.ConfiguracionS3{Bucket: "test-bucket"}
 
 	// Eliminar serie de S3
 	eliminados, err := gestor.eliminarSerieDeS3(1)
@@ -3035,10 +2946,6 @@ func TestEliminarSerieDeS3_Exitoso(t *testing.T) {
 // TestProcesarEliminacionesPendientes_SinS3 verifica que no hace nada sin S3
 func TestProcesarEliminacionesPendientes_SinS3(t *testing.T) {
 	gestor := crearGestorBordeParaTest(t)
-
-	clienteOriginal := clienteS3
-	clienteS3 = nil
-	defer func() { clienteS3 = clienteOriginal }()
 
 	// Guardar pendiente manualmente
 	pendiente := EliminacionPendiente{SerieId: 1, Path: "test", MarcaTiempo: time.Now().UnixNano(), Intentos: 0}
@@ -3061,19 +2968,12 @@ func TestProcesarEliminacionesPendientes_Exitoso(t *testing.T) {
 	gestor := crearGestorBordeParaTest(t)
 
 	// Configurar mock
-	clienteOriginal := clienteS3
-	configOriginal := configuracionS3
-	defer func() {
-		clienteS3 = clienteOriginal
-		configuracionS3 = configOriginal
-	}()
-
 	mockS3 := &mockClienteS3{
 		listObjectsOutput:  &s3.ListObjectsV2Output{}, // Sin objetos (ya migrados)
 		deleteObjectOutput: &s3.DeleteObjectOutput{},
 	}
-	clienteS3 = mockS3
-	configuracionS3 = tipos.ConfiguracionS3{Bucket: "test-bucket"}
+	gestor.clienteS3 = mockS3
+	gestor.configS3 = tipos.ConfiguracionS3{Bucket: "test-bucket"}
 
 	// Guardar pendiente
 	err := gestor.guardarEliminacionPendiente(1, "sensor/temp")
@@ -3096,18 +2996,11 @@ func TestProcesarEliminacionesPendientes_FallaConexion(t *testing.T) {
 	gestor := crearGestorBordeParaTest(t)
 
 	// Configurar mock con error
-	clienteOriginal := clienteS3
-	configOriginal := configuracionS3
-	defer func() {
-		clienteS3 = clienteOriginal
-		configuracionS3 = configOriginal
-	}()
-
 	mockS3 := &mockClienteS3{
 		listObjectsErr: fmt.Errorf("conexión fallida"),
 	}
-	clienteS3 = mockS3
-	configuracionS3 = tipos.ConfiguracionS3{Bucket: "test-bucket"}
+	gestor.clienteS3 = mockS3
+	gestor.configS3 = tipos.ConfiguracionS3{Bucket: "test-bucket"}
 
 	// Guardar pendiente
 	err := gestor.guardarEliminacionPendiente(1, "sensor/temp")
@@ -3130,20 +3023,13 @@ func TestProcesarEliminacionesPendientes_MultiplesSeries(t *testing.T) {
 	gestor := crearGestorBordeParaTest(t)
 
 	// Configurar mock
-	clienteOriginal := clienteS3
-	configOriginal := configuracionS3
-	defer func() {
-		clienteS3 = clienteOriginal
-		configuracionS3 = configOriginal
-	}()
-
 	mockS3 := &mockClienteS3{
 		listObjectsOutput:  &s3.ListObjectsV2Output{},
 		putObjectOutput:    &s3.PutObjectOutput{},
 		deleteObjectOutput: &s3.DeleteObjectOutput{},
 	}
-	clienteS3 = mockS3
-	configuracionS3 = tipos.ConfiguracionS3{Bucket: "test-bucket"}
+	gestor.clienteS3 = mockS3
+	gestor.configS3 = tipos.ConfiguracionS3{Bucket: "test-bucket"}
 
 	// Guardar varias pendientes
 	for i := 1; i <= 5; i++ {

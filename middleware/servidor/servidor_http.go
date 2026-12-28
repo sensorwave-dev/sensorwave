@@ -1,9 +1,11 @@
 package servidor
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -17,6 +19,56 @@ type Cliente struct {
 	Canal   chan Mensaje
 	cerrado bool
 	mu      sync.Mutex
+}
+
+// enviar encola un mensaje para el suscriptor sin bloquear. Toma c.mu y no
+// envía si el canal ya se cerró (desconexión o baja), que es lo que antes
+// provocaba el pánico "send on closed channel" (falencia 63). Devuelve false
+// si no se pudo encolar (cerrado o buffer lleno).
+func (c *Cliente) enviar(m Mensaje) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cerrado {
+		return false
+	}
+	select {
+	case c.Canal <- m:
+		return true
+	default:
+		return false
+	}
+}
+
+// cerrar cierra el canal del suscriptor una sola vez.
+func (c *Cliente) cerrar() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.cerrado {
+		close(c.Canal)
+		c.cerrado = true
+	}
+}
+
+// Los límites configurables del servidor HTTP (falencia 66) están en Config:
+// MaxSuscriptoresHTTP, TamBufferSuscriptorHTTP y TimeoutCabeceraHTTP.
+
+const (
+	// maxCuerpoPublicacion: el sobre JSON de un payload de 64 KB (base64)
+	// ocupa ~88 KB; se deja margen.
+	maxCuerpoPublicacion = 256 << 10
+	maxCuerpoAck         = 4 << 10
+)
+
+// nuevoIDSuscriptor genera un ID aleatorio de 128 bits en hex. Antes era
+// time.Now().UnixNano(): predecible y con colisiones posibles; como el ID es
+// lo que autoriza un ACK, cualquiera podía confirmar mensajes de otro
+// (falencia 65).
+func nuevoIDSuscriptor() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
 }
 
 // InflightTracker rastrea mensajes QoS1 pendientes de ACK por suscriptor HTTP
@@ -94,58 +146,15 @@ func (t *InflightTracker) EliminarSuscriptor(suscriptorID string) int {
 	return n
 }
 
-var (
-	clientesPorTopico = make(map[string]map[string]*Cliente)
-	clientesPorID     = make(map[string]*Cliente)
-	mutexHTTP         sync.Mutex
-
-	// inflightHTTP rastrea los mensajes QoS1 pendientes de ACK por suscriptor
-	// HTTP, con backoff RFC 7252 (constantes compartidas en middleware/internal/qos).
-	inflightHTTP = NewInflightTracker()
-)
-
 const LOG_HTTP string = "HTTP"
 
-// IniciarHTTP inicia un servidor HTTP en el puerto especificado.
-// La función retorna cuando el servidor está listo para aceptar conexiones.
-func IniciarHTTP(puerto string) {
-	listo := make(chan struct{})
-
-	go func() {
-		mux := muxHTTP()
-
-		// Crear listener primero para saber cuándo está listo
-		listener, err := net.Listen("tcp", ":"+puerto)
-		if err != nil {
-			loggerFatal(LOG_HTTP, "Error al iniciar listener: %v", err)
-		}
-
-		// Configurar servidor HTTP con timeouts apropiados para SSE
-		// ReadTimeout: 0 (sin límite) para permitir conexiones largas
-		// WriteTimeout: 0 (sin límite) para permitir streaming SSE indefinido
-		server := &http.Server{
-			Handler:      mux,
-			ReadTimeout:  0, // Sin timeout de lectura
-			WriteTimeout: 0, // Sin timeout de escritura (crítico para SSE)
-			IdleTimeout:  0, // Sin timeout de idle
-		}
-
-		loggerPrint(LOG_HTTP, "Servidor iniciado - Puerto: %s", puerto)
-		close(listo) // Señalizar que está listo para aceptar conexiones
-
-		server.Serve(listener)
-	}()
-
-	<-listo // Esperar a que la goroutine avise que está listo
-}
-
-func muxHTTP() *http.ServeMux {
+func (s *Servidor) muxHTTP() *http.ServeMux {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /sensorwave", manejarSuscripcionHTTP)
+	mux.HandleFunc("GET /sensorwave", s.manejarSuscripcionHTTP)
 	mux.HandleFunc("HEAD /sensorwave", metodoNoPermitidoHTTP)
-	mux.HandleFunc("POST /sensorwave", manejarPublicacionHTTP)
-	mux.HandleFunc("DELETE /sensorwave", manejarDesuscripcionHTTP)
-	mux.HandleFunc("POST /sensorwave/ack", manejarAckHTTP)
+	mux.HandleFunc("POST /sensorwave", s.manejarPublicacionHTTP)
+	mux.HandleFunc("DELETE /sensorwave", s.manejarDesuscripcionHTTP)
+	mux.HandleFunc("POST /sensorwave/ack", s.manejarAckHTTP)
 	return mux
 }
 
@@ -153,7 +162,7 @@ func metodoNoPermitidoHTTP(w http.ResponseWriter, _ *http.Request) {
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
-func manejarSuscripcionHTTP(w http.ResponseWriter, r *http.Request) {
+func (s *Servidor) manejarSuscripcionHTTP(w http.ResponseWriter, r *http.Request) {
 	topico := r.URL.Query().Get("topico")
 	if topico == "" {
 		http.Error(w, "Falta el parámetro 'topico'", http.StatusBadRequest)
@@ -170,6 +179,27 @@ func manejarSuscripcionHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	clienteID := nuevoIDSuscriptor()
+	cliente := &Cliente{
+		ID:      clienteID,
+		Canal:   make(chan Mensaje, s.cfg.TamBufferSuscriptorHTTP),
+		cerrado: false,
+	}
+
+	// Registrar respetando el máximo de suscripciones (falencia 66)
+	s.muHTTP.Lock()
+	if len(s.clientesPorID) >= s.cfg.MaxSuscriptoresHTTP {
+		s.muHTTP.Unlock()
+		http.Error(w, "Demasiadas suscripciones", http.StatusServiceUnavailable)
+		return
+	}
+	if s.clientesPorTopico[normalizado] == nil {
+		s.clientesPorTopico[normalizado] = make(map[string]*Cliente)
+	}
+	s.clientesPorTopico[normalizado][clienteID] = cliente
+	s.clientesPorID[clienteID] = cliente
+	s.muHTTP.Unlock()
+
 	// Configurar cabeceras SSE antes de escribir el status
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -179,42 +209,22 @@ func manejarSuscripcionHTTP(w http.ResponseWriter, r *http.Request) {
 	// Escribir status 200 explícitamente para iniciar la respuesta
 	w.WriteHeader(http.StatusOK)
 
-	clienteID := fmt.Sprintf("%d", time.Now().UnixNano())
-	cliente := &Cliente{
-		ID:      clienteID,
-		Canal:   make(chan Mensaje, 10000),
-		cerrado: false,
-	}
-
-	mutexHTTP.Lock()
-	if clientesPorTopico[normalizado] == nil {
-		clientesPorTopico[normalizado] = make(map[string]*Cliente)
-	}
-	clientesPorTopico[normalizado][clienteID] = cliente
-	clientesPorID[clienteID] = cliente
-	mutexHTTP.Unlock()
-
 	defer func() {
-		mutexHTTP.Lock()
-		if clientes, exists := clientesPorTopico[normalizado]; exists {
+		s.muHTTP.Lock()
+		if clientes, exists := s.clientesPorTopico[normalizado]; exists {
 			delete(clientes, clienteID)
 			if len(clientes) == 0 {
-				delete(clientesPorTopico, normalizado)
+				delete(s.clientesPorTopico, normalizado)
 			}
 		}
-		delete(clientesPorID, clienteID)
-		mutexHTTP.Unlock()
+		delete(s.clientesPorID, clienteID)
+		s.muHTTP.Unlock()
 
-		cliente.mu.Lock()
-		if !cliente.cerrado {
-			close(cliente.Canal)
-			cliente.cerrado = true
-		}
-		cliente.mu.Unlock()
+		cliente.cerrar()
 
-		inflightHTTP.EliminarSuscriptor(clienteID)
+		s.inflightHTTP.EliminarSuscriptor(clienteID)
 
-		loggerPrint(LOG_HTTP, "Cliente desconectado - ID: %s, Tópico: %s", clienteID, normalizado)
+		s.logf(LOG_HTTP, "Cliente desconectado - ID: %s, Tópico: %s", clienteID, normalizado)
 	}()
 
 	flusher, ok := w.(http.Flusher)
@@ -226,7 +236,7 @@ func manejarSuscripcionHTTP(w http.ResponseWriter, r *http.Request) {
 	// Enviar mensaje inicial con clienteID y hacer flush inmediatamente
 	_, err = fmt.Fprintf(w, "data: {\"clienteID\":\"%s\"}\n\n", clienteID)
 	if err != nil {
-		loggerPrint(LOG_HTTP, "Error al enviar clienteID - ID: %s, Error: %v", clienteID, err)
+		s.logf(LOG_HTTP, "Error al enviar clienteID - ID: %s, Error: %v", clienteID, err)
 		return
 	}
 	flusher.Flush()
@@ -234,9 +244,9 @@ func manejarSuscripcionHTTP(w http.ResponseWriter, r *http.Request) {
 	// Pequeña pausa para asegurar que el paquete TCP se envíe antes de que el cliente lea
 	time.Sleep(100 * time.Millisecond)
 
-	loggerPrint(LOG_HTTP, "ClienteID enviado y flush realizado - ID: %s", clienteID)
+	s.logf(LOG_HTTP, "ClienteID enviado y flush realizado - ID: %s", clienteID)
 
-	loggerPrint(LOG_HTTP, "Cliente conectado - ID: %s, Tópico: %s", clienteID, normalizado)
+	s.logf(LOG_HTTP, "Cliente conectado - ID: %s, Tópico: %s", clienteID, normalizado)
 
 	// Crear ticker de keepalive para mantener la conexión viva (cada 5 segundos)
 	// Intervalo muy corto para evitar que routers/firewalls cierren la conexión TCP por inactividad
@@ -247,20 +257,28 @@ func manejarSuscripcionHTTP(w http.ResponseWriter, r *http.Request) {
 	// Loop principal: manejar mensajes del channel y keepalives
 	for {
 		select {
+		case <-s.fin:
+			// El servidor se cierra (Cerrar): se corta la suscripción.
+			return
+		case <-r.Context().Done():
+			// El cliente cerró la conexión: se libera enseguida (antes se
+			// notaba recién al fallar una escritura del keepalive, 5-10 s).
+			s.logf(LOG_HTTP, "Cliente desconectado (contexto) - ID: %s", clienteID)
+			return
 		case msg, ok := <-cliente.Canal:
 			if !ok {
 				// Canal cerrado, salir del loop
-				loggerPrint(LOG_HTTP, "Canal cerrado para cliente - ID: %s", clienteID)
+				s.logf(LOG_HTTP, "Canal cerrado para cliente - ID: %s", clienteID)
 				return
 			}
 			jsonBytes, err := json.Marshal(msg)
 			if err != nil {
-				loggerPrint(LOG_HTTP, "Error - No se pudo serializar mensaje: %v", err)
+				s.logf(LOG_HTTP, "Error - No se pudo serializar mensaje: %v", err)
 				continue
 			}
 			_, err = fmt.Fprintf(w, "data: %s\n\n", string(jsonBytes))
 			if err != nil {
-				loggerPrint(LOG_HTTP, "Error al escribir mensaje al cliente - ID: %s, Error: %v", clienteID, err)
+				s.logf(LOG_HTTP, "Error al escribir mensaje al cliente - ID: %s, Error: %v", clienteID, err)
 				return
 			}
 			flusher.Flush()
@@ -269,7 +287,7 @@ func manejarSuscripcionHTTP(w http.ResponseWriter, r *http.Request) {
 			// Enviar comentario SSE (válido y no dispara callbacks) para mantener viva la conexión
 			_, err := fmt.Fprintf(w, ":keepalive\n\n")
 			if err != nil {
-				loggerPrint(LOG_HTTP, "Error al enviar keepalive - ID: %s, Error: %v", clienteID, err)
+				s.logf(LOG_HTTP, "Error al enviar keepalive - ID: %s, Error: %v", clienteID, err)
 				return
 			}
 			flusher.Flush()
@@ -278,7 +296,7 @@ func manejarSuscripcionHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // Manejar publicaciones de mensajes
-func manejarPublicacionHTTP(w http.ResponseWriter, r *http.Request) {
+func (s *Servidor) manejarPublicacionHTTP(w http.ResponseWriter, r *http.Request) {
 	topicoQuery := r.URL.Query().Get("topico")
 	if topicoQuery == "" {
 		http.Error(w, "Falta el parámetro 'topico'", http.StatusBadRequest)
@@ -295,9 +313,14 @@ func manejarPublicacionHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Leer el cuerpo de la solicitud
+	// Leer el cuerpo de la solicitud, con límite de tamaño (falencia 66)
 	var mensaje Mensaje
-	err = json.NewDecoder(r.Body).Decode(&mensaje)
+	err = json.NewDecoder(http.MaxBytesReader(w, r.Body, maxCuerpoPublicacion)).Decode(&mensaje)
+	var errGrande *http.MaxBytesError
+	if errors.As(err, &errGrande) {
+		http.Error(w, "Cuerpo demasiado grande", http.StatusRequestEntityTooLarge)
+		return
+	}
 	if err != nil {
 		http.Error(w, "Error al procesar el cuerpo de la solicitud: "+err.Error(), http.StatusBadRequest)
 		return
@@ -330,9 +353,7 @@ func manejarPublicacionHTTP(w http.ResponseWriter, r *http.Request) {
 	// enviar a los protocolos
 	if mensaje.Original {
 		mensaje.Original = false
-		go enviarHTTP(LOG_HTTP, mensaje)
-		go enviarCoAP(LOG_HTTP, mensaje)
-		go enviarMQTT(LOG_HTTP, mensaje)
+		s.distribuir(LOG_HTTP, mensaje, true, true, true)
 	}
 	// Responder al cliente que envió el POST
 	if mensaje.QoS == 1 {
@@ -346,7 +367,7 @@ func manejarPublicacionHTTP(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-func manejarDesuscripcionHTTP(w http.ResponseWriter, r *http.Request) {
+func (s *Servidor) manejarDesuscripcionHTTP(w http.ResponseWriter, r *http.Request) {
 	topico := r.URL.Query().Get("topico")
 	clienteID := r.URL.Query().Get("clienteID")
 
@@ -361,30 +382,28 @@ func manejarDesuscripcionHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	mutexHTTP.Lock()
+	s.muHTTP.Lock()
 	var clienteEncontrado *Cliente
-	if clientes, exists := clientesPorTopico[normalizado]; exists {
+	if clientes, exists := s.clientesPorTopico[normalizado]; exists {
 		if cliente, existe := clientes[clienteID]; existe {
 			clienteEncontrado = cliente
 			delete(clientes, clienteID)
 			if len(clientes) == 0 {
-				delete(clientesPorTopico, normalizado)
+				delete(s.clientesPorTopico, normalizado)
 			}
 		}
 	}
-	mutexHTTP.Unlock()
+	s.muHTTP.Unlock()
 
 	if clienteEncontrado != nil {
-		clienteEncontrado.mu.Lock()
-		if !clienteEncontrado.cerrado {
-			close(clienteEncontrado.Canal)
-			clienteEncontrado.cerrado = true
-		}
-		clienteEncontrado.mu.Unlock()
+		s.muHTTP.Lock()
+		delete(s.clientesPorID, clienteID)
+		s.muHTTP.Unlock()
+		clienteEncontrado.cerrar()
 
-		inflightHTTP.EliminarSuscriptor(clienteID)
+		s.inflightHTTP.EliminarSuscriptor(clienteID)
 
-		loggerPrint(LOG_HTTP, "Cliente desuscrito - ID: %s, Tópico: %s", clienteID, normalizado)
+		s.logf(LOG_HTTP, "Cliente desuscrito - ID: %s, Tópico: %s", clienteID, normalizado)
 		w.WriteHeader(http.StatusOK)
 	} else {
 		http.Error(w, "Cliente no encontrado", http.StatusNotFound)
@@ -396,9 +415,9 @@ type solicitudAck struct {
 	MensajeID string `json:"mensajeId"`
 }
 
-func manejarAckHTTP(w http.ResponseWriter, r *http.Request) {
+func (s *Servidor) manejarAckHTTP(w http.ResponseWriter, r *http.Request) {
 	var ack solicitudAck
-	if err := json.NewDecoder(r.Body).Decode(&ack); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxCuerpoAck)).Decode(&ack); err != nil {
 		http.Error(w, "Error al procesar el cuerpo de la solicitud", http.StatusBadRequest)
 		return
 	}
@@ -407,48 +426,52 @@ func manejarAckHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	mutexHTTP.Lock()
-	cliente := clientesPorID[ack.ClienteID]
-	mutexHTTP.Unlock()
+	s.muHTTP.Lock()
+	cliente := s.clientesPorID[ack.ClienteID]
+	s.muHTTP.Unlock()
 	if cliente == nil {
 		http.Error(w, "Cliente no encontrado", http.StatusNotFound)
 		return
 	}
 
-	inflightHTTP.Ack(ack.MensajeID, ack.ClienteID)
+	s.inflightHTTP.Ack(ack.MensajeID, ack.ClienteID)
 	w.WriteHeader(http.StatusOK)
 }
 
-func enviarHTTPQoS1(LOG string, c *Cliente, msg Mensaje) {
+func (s *Servidor) enviarHTTPQoS1(LOG string, c *Cliente, msg Mensaje) {
 	if msg.MensajeID == "" {
-		loggerPrint(LOG, "Error - QoS 1 sin MensajeID, no se envía")
+		s.logf(LOG, "Error - QoS 1 sin MensajeID, no se envía")
 		return
 	}
 	// Registrar en el tracker compartido. Si ya estaba pendiente (dedup), no
 	// iniciar un nuevo ciclo de redelivery.
-	if !inflightHTTP.Registrar(msg.MensajeID, c.ID) {
+	if !s.inflightHTTP.Registrar(msg.MensajeID, c.ID) {
 		return
 	}
 
-	go func() {
+	s.lanzar(func() {
 		// Backoff RFC 7252: ACK_TIMEOUT aleatorizado + ×2 por reintento.
 		delay := qos.JitterAckTimeout()
 		for intento := 0; intento <= qos.MaxRetransmisiones; intento++ {
-			if !inflightHTTP.Existe(msg.MensajeID, c.ID) {
+			if !s.inflightHTTP.Existe(msg.MensajeID, c.ID) {
+				return
+			}
+			if !c.enviar(msg) {
+				// Cerrado (el suscriptor se fue) o buffer lleno; el ACK
+				// confirmará la recepción si llegó.
+				s.logf(LOG, "Error - No se pudo enviar mensaje QoS 1 - MensajeID: %s, Intento: %d, Razón: canal cerrado o lleno", msg.MensajeID, intento)
+			}
+			if intento == qos.MaxRetransmisiones {
+				s.inflightHTTP.Ack(msg.MensajeID, c.ID) // agotado: liberar
 				return
 			}
 			select {
-			case c.Canal <- msg:
-				// Éxito silencioso - el ACK confirmará la recepción
-			default:
-				loggerPrint(LOG, "Error - No se pudo enviar mensaje QoS 1 - MensajeID: %s, Intento: %d, Razón: canal bloqueado", msg.MensajeID, intento)
-			}
-			if intento == qos.MaxRetransmisiones {
-				inflightHTTP.Ack(msg.MensajeID, c.ID) // agotado: liberar
+			case <-s.fin:
+				s.inflightHTTP.Ack(msg.MensajeID, c.ID)
 				return
+			case <-time.After(delay):
 			}
-			time.Sleep(delay)
 			delay *= qos.FactorBackoff
 		}
-	}()
+	})
 }

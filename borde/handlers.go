@@ -1,6 +1,7 @@
 package borde
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,6 +31,12 @@ func HandlerStatus(gestor *GestorBorde) http.HandlerFunc {
 			"rules_count":   len(reglas),
 			"rules_enabled": estadoMotor.Habilitado,
 			"rules_active":  estadoMotor.ReglasActivas,
+
+			"rules_actions_running": estadoMotor.AccionesEnCurso,
+			"rules_retries_pending": estadoMotor.ReintentosPendientes,
+			"rules_groups_nodata":   estadoMotor.GruposSinDatos,
+			"rules_actions_failed":  estadoMotor.AccionesFallidas,
+			"rules_last_error":      estadoMotor.UltimoError,
 		}
 
 		if tags := gestor.ObtenerTags(); len(tags) > 0 {
@@ -45,30 +52,18 @@ func HandlerListarSeries(gestor *GestorBorde) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		patron := r.URL.Query().Get("patron")
 		if patron == "" {
-			patron = "*"
+			patron = "#"
+		}
+		if err := tipos.ValidarPatron(patron); err != nil {
+			tipos.EnviarError(w, http.StatusBadRequest, err.Error())
+			return
 		}
 
-		var series []tipos.Serie
-		var err error
-
-		if patron == "*" {
-			paths, err := gestor.ListarSeries()
-			if err != nil {
-				tipos.EnviarError(w, http.StatusInternalServerError, err.Error())
-				return
-			}
-			for _, p := range paths {
-				s, err := gestor.ObtenerSeries(p)
-				if err == nil {
-					series = append(series, s)
-				}
-			}
-		} else {
-			series, err = gestor.ListarSeriesPorPath(patron)
-			if err != nil {
-				tipos.EnviarError(w, http.StatusInternalServerError, err.Error())
-				return
-			}
+		// "#" no incluye las series del sistema (swctl/...): se listan con "swctl/#".
+		series, err := gestor.ListarSeriesPorPath(patron)
+		if err != nil {
+			tipos.EnviarError(w, http.StatusInternalServerError, err.Error())
+			return
 		}
 
 		tipos.EnviarJSON(w, series)
@@ -113,7 +108,7 @@ func HandlerCrearSerie(gestor *GestorBorde) http.HandlerFunc {
 		}
 
 		if err := tipos.LeerJSON(r, &req); err != nil {
-			tipos.EnviarError(w, http.StatusBadRequest, err.Error())
+			tipos.EnviarError(w, tipos.EstadoErrorCuerpo(err), err.Error())
 			return
 		}
 
@@ -122,26 +117,15 @@ func HandlerCrearSerie(gestor *GestorBorde) http.HandlerFunc {
 			return
 		}
 
-		// Crear serie con defaults
-		serie := tipos.Serie{
+		serie := CompletarSerie(tipos.Serie{
 			Path:                 req.Path,
 			TipoDatos:            parsearTipoDatos(req.Tipo),
-			TamañoBloque:         100,
+			TamañoBloque:         req.TamañoBloque,
 			TiempoAlmacenamiento: req.TiempoAlmacenamiento,
 			Tags:                 req.Tags,
 			CompresionBytes:      tipos.TipoCompresion(req.CompresionBytes),
 			CompresionBloque:     tipos.TipoCompresionBloque(req.CompresionBloque),
-		}
-
-		if req.TamañoBloque > 0 {
-			serie.TamañoBloque = req.TamañoBloque
-		}
-		if serie.CompresionBytes == "" {
-			serie.CompresionBytes = tipos.SinCompresionBytes
-		}
-		if serie.CompresionBloque == "" {
-			serie.CompresionBloque = tipos.SinCompresionBloque
-		}
+		})
 
 		if _, err := gestor.ObtenerSeries(req.Path); err == nil {
 			tipos.EnviarJSON(w, map[string]any{
@@ -163,6 +147,15 @@ func HandlerCrearSerie(gestor *GestorBorde) http.HandlerFunc {
 	}
 }
 
+// enviarExito responde a una operación, con sus advertencias si las hay.
+func enviarExito(w http.ResponseWriter, mensaje string, avisos []string) {
+	respuesta := map[string]interface{}{"exito": true, "mensaje": mensaje}
+	if len(avisos) > 0 {
+		respuesta["advertencias"] = avisos
+	}
+	tipos.EnviarJSON(w, respuesta)
+}
+
 // HandlerEliminarSerie elimina una serie
 func HandlerEliminarSerie(gestor *GestorBorde) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -177,15 +170,13 @@ func HandlerEliminarSerie(gestor *GestorBorde) http.HandlerFunc {
 			return
 		}
 
-		if err := gestor.EliminarSerie(path); err != nil {
-			tipos.EnviarError(w, http.StatusInternalServerError, err.Error())
+		avisos, err := gestor.eliminarSerieConAvisos(path)
+		if err != nil {
+			tipos.EnviarError(w, estadoErrorOperacion(err), err.Error())
 			return
 		}
 
-		tipos.EnviarJSON(w, map[string]interface{}{
-			"exito":   true,
-			"mensaje": fmt.Sprintf("Serie %s eliminada", path),
-		})
+		enviarExito(w, fmt.Sprintf("Serie %s eliminada", path), avisos)
 	}
 }
 
@@ -203,7 +194,12 @@ func HandlerInsertar(gestor *GestorBorde) http.HandlerFunc {
 			MarcaTiempo int64  `json:"marca_tiempo,omitempty"`
 		}
 
-		dec := json.NewDecoder(r.Body)
+		cuerpo, err := tipos.LeerCuerpo(r, tipos.MaxCuerpoJSON)
+		if err != nil {
+			tipos.EnviarError(w, tipos.EstadoErrorCuerpo(err), err.Error())
+			return
+		}
+		dec := json.NewDecoder(bytes.NewReader(cuerpo))
 		dec.UseNumber()
 		if err := dec.Decode(&req); err != nil {
 			tipos.EnviarError(w, http.StatusBadRequest, err.Error())
@@ -257,7 +253,7 @@ func HandlerConsultarRango(gestor *GestorBorde) http.HandlerFunc {
 		}
 
 		if err := tipos.LeerJSON(r, &req); err != nil {
-			tipos.EnviarError(w, http.StatusBadRequest, err.Error())
+			tipos.EnviarError(w, tipos.EstadoErrorCuerpo(err), err.Error())
 			return
 		}
 
@@ -294,7 +290,7 @@ func HandlerConsultarUltimo(gestor *GestorBorde) http.HandlerFunc {
 		}
 
 		if err := tipos.LeerJSON(r, &req); err != nil {
-			tipos.EnviarError(w, http.StatusBadRequest, err.Error())
+			tipos.EnviarError(w, tipos.EstadoErrorCuerpo(err), err.Error())
 			return
 		}
 
@@ -339,7 +335,7 @@ func HandlerConsultarAgregacion(gestor *GestorBorde) http.HandlerFunc {
 		}
 
 		if err := tipos.LeerJSON(r, &req); err != nil {
-			tipos.EnviarError(w, http.StatusBadRequest, err.Error())
+			tipos.EnviarError(w, tipos.EstadoErrorCuerpo(err), err.Error())
 			return
 		}
 
@@ -393,7 +389,7 @@ func HandlerConsultarAgregacionTemporal(gestor *GestorBorde) http.HandlerFunc {
 		}
 
 		if err := tipos.LeerJSON(r, &req); err != nil {
-			tipos.EnviarError(w, http.StatusBadRequest, err.Error())
+			tipos.EnviarError(w, tipos.EstadoErrorCuerpo(err), err.Error())
 			return
 		}
 
@@ -460,7 +456,7 @@ func HandlerCrearRegla(gestor *GestorBorde) http.HandlerFunc {
 
 		var regla Regla
 		if err := tipos.LeerJSON(r, &regla); err != nil {
-			tipos.EnviarError(w, http.StatusBadRequest, err.Error())
+			tipos.EnviarError(w, tipos.EstadoErrorCuerpo(err), err.Error())
 			return
 		}
 
@@ -474,15 +470,19 @@ func HandlerCrearRegla(gestor *GestorBorde) http.HandlerFunc {
 		}
 
 		if err := gestor.AgregarRegla(&regla); err != nil {
-			tipos.EnviarError(w, http.StatusInternalServerError, err.Error())
+			tipos.EnviarError(w, estadoErrorOperacion(err), err.Error())
 			return
 		}
 
-		tipos.EnviarJSON(w, map[string]interface{}{
+		respuesta := map[string]interface{}{
 			"exito":   true,
 			"mensaje": fmt.Sprintf("Regla '%s' creada correctamente", regla.Nombre),
 			"datos":   regla,
-		})
+		}
+		if avisos := gestor.AdvertenciasRegla(&regla); len(avisos) > 0 {
+			respuesta["advertencias"] = avisos
+		}
+		tipos.EnviarJSON(w, respuesta)
 	}
 }
 
@@ -520,15 +520,13 @@ func HandlerEliminarRegla(gestor *GestorBorde) http.HandlerFunc {
 			return
 		}
 
-		if err := gestor.EliminarRegla(id); err != nil {
-			tipos.EnviarError(w, http.StatusInternalServerError, err.Error())
+		avisos, err := gestor.motorReglas.eliminarConAvisos(id)
+		if err != nil {
+			tipos.EnviarError(w, estadoErrorOperacion(err), err.Error())
 			return
 		}
 
-		tipos.EnviarJSON(w, map[string]interface{}{
-			"exito":   true,
-			"mensaje": fmt.Sprintf("Regla %s eliminada", id),
-		})
+		enviarExito(w, fmt.Sprintf("Regla %s eliminada", id), avisos)
 	}
 }
 
@@ -551,12 +549,13 @@ func HandlerHabilitarRegla(gestor *GestorBorde) http.HandlerFunc {
 		}
 
 		if err := tipos.LeerJSON(r, &req); err != nil {
-			tipos.EnviarError(w, http.StatusBadRequest, err.Error())
+			tipos.EnviarError(w, tipos.EstadoErrorCuerpo(err), err.Error())
 			return
 		}
 
-		if err := gestor.HabilitarRegla(id, req.Activa); err != nil {
-			tipos.EnviarError(w, http.StatusInternalServerError, err.Error())
+		avisos, err := gestor.motorReglas.habilitarConAvisos(id, req.Activa)
+		if err != nil {
+			tipos.EnviarError(w, estadoErrorOperacion(err), err.Error())
 			return
 		}
 
@@ -565,14 +564,11 @@ func HandlerHabilitarRegla(gestor *GestorBorde) http.HandlerFunc {
 			estado = "habilitada"
 		}
 
-		tipos.EnviarJSON(w, map[string]interface{}{
-			"exito":   true,
-			"mensaje": fmt.Sprintf("Regla %s %s", id, estado),
-		})
+		enviarExito(w, fmt.Sprintf("Regla %s %s", id, estado), avisos)
 	}
 }
 
-// HandlerHabilitarMotorReglas habilita todas las reglas
+// HandlerHabilitarMotorReglas enciende el motor completo, sin cambiar qué reglas están activas
 func HandlerHabilitarMotorReglas(gestor *GestorBorde) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -580,7 +576,10 @@ func HandlerHabilitarMotorReglas(gestor *GestorBorde) http.HandlerFunc {
 			return
 		}
 
-		gestor.HabilitarMotorReglas(true)
+		if err := gestor.HabilitarMotorReglas(true); err != nil {
+			tipos.EnviarError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 
 		tipos.EnviarJSON(w, map[string]interface{}{
 			"exito":   true,
@@ -589,7 +588,7 @@ func HandlerHabilitarMotorReglas(gestor *GestorBorde) http.HandlerFunc {
 	}
 }
 
-// HandlerDeshabilitarMotorReglas deshabilita todas las reglas
+// HandlerDeshabilitarMotorReglas apaga el motor completo, sin cambiar qué reglas están activas
 func HandlerDeshabilitarMotorReglas(gestor *GestorBorde) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -597,7 +596,10 @@ func HandlerDeshabilitarMotorReglas(gestor *GestorBorde) http.HandlerFunc {
 			return
 		}
 
-		gestor.HabilitarMotorReglas(false)
+		if err := gestor.HabilitarMotorReglas(false); err != nil {
+			tipos.EnviarError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 
 		tipos.EnviarJSON(w, map[string]interface{}{
 			"exito":   true,
@@ -624,7 +626,7 @@ func HandlerActualizarTags(gestor *GestorBorde) http.HandlerFunc {
 
 		var tags map[string]string
 		if err := tipos.LeerJSON(r, &tags); err != nil {
-			tipos.EnviarError(w, http.StatusBadRequest, err.Error())
+			tipos.EnviarError(w, tipos.EstadoErrorCuerpo(err), err.Error())
 			return
 		}
 
@@ -644,16 +646,44 @@ func HandlerActualizarTags(gestor *GestorBorde) http.HandlerFunc {
 // HELPERS
 // ============================================================================
 
-func estadoErrorOperacion(err error) int {
+// CompletarSerie aplica los valores por defecto de una serie nueva: bloques de
+// 100 mediciones y sin compresión. La usan la API REST, SensorWaveQL y los
+// comandos remotos, para que una serie creada por cualquier vía quede igual.
+func CompletarSerie(serie tipos.Serie) tipos.Serie {
+	if serie.TamañoBloque <= 0 {
+		serie.TamañoBloque = 100
+	}
+	if serie.CompresionBytes == "" {
+		serie.CompresionBytes = tipos.SinCompresionBytes
+	}
+	if serie.CompresionBloque == "" {
+		serie.CompresionBloque = tipos.SinCompresionBloque
+	}
+	return serie
+}
+
+// EstadoHTTPError clasifica un error de una operación del gestor en un código
+// HTTP: 400 si los datos son inválidos, 404 si la serie o la regla no existe,
+// 409 si la regla ya existe y 500 en otro caso. La usan los handlers REST y
+// SensorWaveQL, para que las dos vías respondan igual.
+func EstadoHTTPError(err error) int {
 	var validacion errorValidacion
-	if errors.As(err, &validacion) || errors.Is(err, errTipoIncompatible) {
+	if errors.As(err, &validacion) || errors.Is(err, errTipoIncompatible) || errors.Is(err, errTiempoFueraDeRango) {
 		return http.StatusBadRequest
 	}
-	if errors.Is(err, errSerieNoEncontrada) {
+	if errors.Is(err, ErrAlmacenLleno) {
+		return http.StatusInsufficientStorage
+	}
+	if errors.Is(err, ErrReglaExistente) {
+		return http.StatusConflict
+	}
+	if errors.Is(err, errSerieNoEncontrada) || errors.Is(err, errReglaNoEncontrada) || errors.Is(err, errSinDatos) {
 		return http.StatusNotFound
 	}
 	return http.StatusInternalServerError
 }
+
+func estadoErrorOperacion(err error) int { return EstadoHTTPError(err) }
 
 // valorParaSerie convierte el número JSON al tipo de la serie.
 // En Integer exige que el texto entre en int64.

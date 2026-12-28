@@ -19,11 +19,16 @@ import (
 
 const timeoutConsultaDefault = 30 * time.Second
 
+// maxEsperaReconexion es la espera más larga entre dos intentos de reconexión
+// con el broker. Sin fijarla, paho llega a 10 minutos (N24).
+const maxEsperaReconexion = 60 * time.Second
+
 // clienteBordeMQTT implementa clienteBorde usando MQTT federado (swctl/#)
 type clienteBordeMQTT struct {
 	cliente       mqtt.Client
 	idDespachador string
 	consultas     map[string]*consultaPendiente
+	comandos      map[string]chan tipos.RespuestaControlComando
 	mu            sync.Mutex
 }
 
@@ -53,6 +58,7 @@ func nuevoClienteBordeMQTT(broker string) (*clienteBordeMQTT, error) {
 		AddBroker(broker).
 		SetClientID("sw-despachador-" + idDespachador).
 		SetAutoReconnect(true).
+		SetMaxReconnectInterval(maxEsperaReconexion).
 		SetResumeSubs(true).
 		SetConnectRetry(false).
 		SetConnectTimeout(5 * time.Second)
@@ -66,10 +72,14 @@ func nuevoClienteBordeMQTT(broker string) (*clienteBordeMQTT, error) {
 		cliente:       cliente,
 		idDespachador: idDespachador,
 		consultas:     make(map[string]*consultaPendiente),
+		comandos:      make(map[string]chan tipos.RespuestaControlComando),
 	}
 
-	filtro := tipos.ConstruirTopicoRespuestasDespachador(idDespachador)
-	token := cliente.Subscribe(filtro, 1, cb.manejarRespuesta)
+	filtros := map[string]byte{
+		tipos.ConstruirTopicoRespuestasDespachador(idDespachador): 1,
+		tipos.ConstruirTopicoComandosDespachador(idDespachador):   1,
+	}
+	token := cliente.SubscribeMultiple(filtros, cb.manejarRespuesta)
 	if token.Wait() && token.Error() != nil {
 		return nil, fmt.Errorf("error suscribiéndose a respuestas: %w", token.Error())
 	}
@@ -87,13 +97,20 @@ func (cb *clienteBordeMQTT) cerrar() {
 func (cb *clienteBordeMQTT) manejarRespuesta(_ mqtt.Client, msg mqtt.Message) {
 	partesTopico := splitTopic(msg.Topic())
 	// swctl/despachadores/{idDesp}/consultas/{idConsulta}/parte|error/...
+	// swctl/despachadores/{idDesp}/comandos/{idComando}/respuesta
 	if len(partesTopico) < 6 ||
 		partesTopico[0] != "swctl" ||
 		partesTopico[1] != "despachadores" ||
-		partesTopico[3] != "consultas" {
+		partesTopico[2] != cb.idDespachador {
 		return
 	}
-	if partesTopico[2] != cb.idDespachador {
+	if partesTopico[3] == "comandos" {
+		if len(partesTopico) == 6 && partesTopico[5] == "respuesta" {
+			cb.recibirRespuestaComando(partesTopico[4], msg.Payload())
+		}
+		return
+	}
+	if partesTopico[3] != "consultas" {
 		return
 	}
 	idConsulta := partesTopico[4]
@@ -116,7 +133,7 @@ func (cb *clienteBordeMQTT) manejarRespuesta(_ mqtt.Client, msg mqtt.Message) {
 		var errResp tipos.RespuestaControlConsultaError
 		if err := json.Unmarshal(msg.Payload(), &errResp); err == nil {
 			select {
-			case consulta.error <- fmt.Errorf("%s: %s", errResp.Codigo, errResp.Mensaje):
+			case consulta.error <- errorDeConsultaBorde(errResp):
 			default:
 			}
 		}
@@ -378,4 +395,98 @@ func deserializarAgregacionTemporal(raw json.RawMessage) (tipos.ResultadoAgregac
 		}
 	}
 	return out, nil
+}
+
+// ============================================================================
+// COMANDOS
+// ============================================================================
+
+// errSinRespuestaComando indica que el nodo no respondió el comando a tiempo:
+// no se sabe si lo aplicó.
+var errSinRespuestaComando = errors.New("el nodo no respondió a tiempo")
+
+// errBordeSinDatos y errBordeSerieNoEncontrada son respuestas normales del
+// nodo, no fallas: no lo marcan como no disponible (38).
+var (
+	errBordeSinDatos          = errors.New("sin datos en el nodo")
+	errBordeSerieNoEncontrada = errors.New("serie no encontrada en el nodo")
+)
+
+// errorDeConsultaBorde convierte el error que publica el nodo. Un nodo con
+// una versión anterior manda consulta_error, que se trata como falla.
+func errorDeConsultaBorde(r tipos.RespuestaControlConsultaError) error {
+	switch r.Codigo {
+	case tipos.CodigoConsultaSinDatos:
+		return fmt.Errorf("%w: %s", errBordeSinDatos, r.Mensaje)
+	case tipos.CodigoConsultaSerieNoEncontrada:
+		return fmt.Errorf("%w: %s", errBordeSerieNoEncontrada, r.Mensaje)
+	}
+	return fmt.Errorf("%s: %s", r.Codigo, r.Mensaje)
+}
+
+// esRespuestaNormalDelBorde indica si el error del borde es «sin datos» o
+// «serie no encontrada», que no indican que el nodo esté caído.
+func esRespuestaNormalDelBorde(err error) bool {
+	return errors.Is(err, errBordeSinDatos) || errors.Is(err, errBordeSerieNoEncontrada)
+}
+
+func (cb *clienteBordeMQTT) recibirRespuestaComando(idComando string, payload []byte) {
+	var respuesta tipos.RespuestaControlComando
+	if err := json.Unmarshal(payload, &respuesta); err != nil {
+		log.Printf("aviso: respuesta ilegible al comando %s: %v", idComando, err)
+		return
+	}
+	cb.mu.Lock()
+	canal, ok := cb.comandos[idComando]
+	cb.mu.Unlock()
+	if !ok {
+		return // llegó tarde o es un duplicado
+	}
+	select {
+	case canal <- respuesta:
+	default:
+	}
+}
+
+// EjecutarComando envía un comando a un nodo y espera su respuesta hasta el
+// vencimiento del comando. No publica una cancelación: si el plazo vence o el
+// contexto se cancela, el resultado queda desconocido y lo informa el error.
+func (cb *clienteBordeMQTT) EjecutarComando(ctx context.Context, solicitud tipos.SolicitudControlComando) (*tipos.RespuestaControlComando, error) {
+	if solicitud.IDComando == "" {
+		solicitud.IDComando = uuid.New().String()
+	}
+	solicitud.Version = 1
+	solicitud.IDDespachador = cb.idDespachador
+
+	canal := make(chan tipos.RespuestaControlComando, 1)
+	cb.mu.Lock()
+	cb.comandos[solicitud.IDComando] = canal
+	cb.mu.Unlock()
+	defer func() {
+		cb.mu.Lock()
+		delete(cb.comandos, solicitud.IDComando)
+		cb.mu.Unlock()
+	}()
+
+	payload, err := json.Marshal(solicitud)
+	if err != nil {
+		return nil, fmt.Errorf("error serializando el comando: %w", err)
+	}
+	topico := tipos.ConstruirTopicoComandoSolicitud(solicitud.IDNodo, solicitud.IDComando)
+	if token := cb.cliente.Publish(topico, 1, false, payload); token.Wait() && token.Error() != nil {
+		// Con QoS 1, un error puede ser la pérdida del acuse: no se sabe si
+		// el broker lo recibió.
+		return nil, fmt.Errorf("%w: error publicando el comando: %v", errSinRespuestaComando, token.Error())
+	}
+
+	espera := time.NewTimer(time.Until(time.Unix(0, solicitud.VenceUnixNano)))
+	defer espera.Stop()
+	select {
+	case respuesta := <-canal:
+		return &respuesta, nil
+	case <-espera.C:
+		return nil, errSinRespuestaComando
+	case <-ctx.Done():
+		return nil, fmt.Errorf("%w: %v", errSinRespuestaComando, ctx.Err())
+	}
 }

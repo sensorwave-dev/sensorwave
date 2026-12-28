@@ -4,8 +4,11 @@ package pebble
 
 import (
 	"errors"
+	"fmt"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 
 	pebbledb "github.com/cockroachdb/pebble"
 
@@ -13,32 +16,74 @@ import (
 )
 
 const (
-	claveNodoID   = "metadatos/nodo_id"
-	claveTagsNodo = "metadatos/tags"
-	claveContador = "metadatos/contador"
-	prefijoSeries = "series/"
-	cotaSeries    = "series0"
-	prefijoReglas = "reglas/"
-	cotaReglas    = "reglas0"
-	prefijoPend   = "pendientes/eliminar/"
-	cotaPend      = "pendientes/eliminar0"
+	claveNodoID      = "metadatos/nodo_id"
+	claveTagsNodo    = "metadatos/tags"
+	claveContador    = "metadatos/contador"
+	claveEstadoMotor = "metadatos/motor_reglas"
+	claveSecuencia   = "metadatos/secuencia_bloques"
+	prefijoSeries    = "series/"
+	cotaSeries       = "series0"
+	prefijoReglas    = "reglas/"
+	cotaReglas       = "reglas0"
+	prefijoPend      = "pendientes/eliminar/"
+	cotaPend         = "pendientes/eliminar0"
 )
 
 type motor struct {
 	db *pebbledb.DB
+
+	// muSeq protege seq, la última secuencia de bloque asignada (N20).
+	muSeq sync.Mutex
+	seq   int64
 }
 
 // Abrir abre o crea un directorio Pebble.
 func Abrir(ruta string) (almacen.Almacen, error) {
-	db, err := pebbledb.Open(ruta, &pebbledb.Options{})
+	return abrir(ruta, &pebbledb.Options{})
+}
+
+func abrir(ruta string, opciones *pebbledb.Options) (almacen.Almacen, error) {
+	db, err := pebbledb.Open(ruta, opciones)
 	if err != nil {
 		return nil, err
 	}
-	return &motor{db: db}, nil
+	m := &motor{db: db}
+	valor, ok, err := m.obtener([]byte(claveSecuencia))
+	if err == nil && ok {
+		m.seq, err = strconv.ParseInt(string(valor), 10, 64)
+	}
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("secuencia de bloques: %w", err)
+	}
+	return m, nil
 }
 
-func (m *motor) AgregarPunto(p almacen.Punto) error {
-	return m.db.Set(claveIngesta(p.SerieID, p.Tiempo), p.Datos, pebbledb.Sync)
+func (m *motor) AgregarPunto(p almacen.Punto, forzar bool) (bool, error) {
+	clave := claveIngesta(p.SerieID, p.Tiempo)
+	nuevo := true
+	_, cierre, err := m.db.Get(clave)
+	switch {
+	case err == nil:
+		nuevo = false
+		cierre.Close()
+	case !errors.Is(err, pebbledb.ErrNotFound):
+		return false, err
+	}
+	modo := pebbledb.Sync
+	if !forzar {
+		modo = pebbledb.NoSync
+	}
+	if err := m.db.Set(clave, p.Datos, modo); err != nil {
+		return false, err
+	}
+	return nuevo, nil
+}
+
+// Sincronizar agrega al WAL un registro sin datos y lo fuerza al disco, y con
+// él todo lo anterior.
+func (m *motor) Sincronizar() error {
+	return m.db.LogData(nil, pebbledb.Sync)
 }
 
 func (m *motor) PuntosIngestaAntiguos(serieID, n int) ([]almacen.Punto, error) {
@@ -117,27 +162,47 @@ func (m *motor) UltimoPunto(serieID int) (almacen.Punto, bool, error) {
 	}, true, nil
 }
 
-func (m *motor) CerrarBloque(b almacen.Bloque, tiempos []int64) error {
+func (m *motor) CerrarBloque(b almacen.Bloque, tiempos []int64) (int64, error) {
 	batch := m.db.NewBatch()
 	defer batch.Close()
+	var seq int64
 	if len(b.Datos) > 0 {
-		if err := batch.Set(claveDatos(b.SerieID, b.Inicio, b.Fin), b.Datos, nil); err != nil {
-			return err
+		// La secuencia y el bloque se escriben en el mismo batch.
+		m.muSeq.Lock()
+		defer m.muSeq.Unlock()
+		seq = m.seq + 1
+		if err := batch.Set(claveDatos(b.SerieID, b.Inicio, b.Fin, seq), b.Datos, nil); err != nil {
+			return 0, err
+		}
+		if err := batch.Set([]byte(claveSecuencia), strconv.AppendInt(nil, seq, 10), nil); err != nil {
+			return 0, err
 		}
 	}
 	for _, tiempo := range tiempos {
 		if err := batch.Delete(claveIngesta(b.SerieID, tiempo), nil); err != nil {
-			return err
+			return 0, err
 		}
 	}
-	return m.db.Apply(batch, pebbledb.Sync)
+	if err := m.db.Apply(batch, pebbledb.Sync); err != nil {
+		return 0, err
+	}
+	if seq > 0 {
+		m.seq = seq
+	}
+	return seq, nil
 }
 
 func (m *motor) BloquesEnRango(serieID int, desdeT, hastaT int64) (almacen.IterBloques, error) {
-	desde, hasta := cotaDatos(serieID)
+	if desdeT > hastaT {
+		return almacen.NuevosBloques(nil), nil
+	}
+	// Las claves están ordenadas por inicio: no se recorren los bloques que
+	// empiezan después del rango (43).
+	desde, _ := cotaDatos(serieID)
+	hasta := cotaDatosHasta(serieID, hastaT)
 	var bloques []almacen.Bloque
 	err := m.recorrer(desde, hasta, func(clave, valor []byte) error {
-		inicio, fin, ok := parseClaveDatos(string(clave))
+		inicio, fin, seq, ok := parseClaveDatos(string(clave))
 		if !ok {
 			return nil
 		}
@@ -148,6 +213,7 @@ func (m *motor) BloquesEnRango(serieID int, desdeT, hastaT int64) (almacen.IterB
 			SerieID: serieID,
 			Inicio:  inicio,
 			Fin:     fin,
+			Seq:     seq,
 			Datos:   slices.Clone(valor),
 		})
 		return nil
@@ -158,16 +224,34 @@ func (m *motor) BloquesEnRango(serieID int, desdeT, hastaT int64) (almacen.IterB
 	return almacen.NuevosBloques(bloques), nil
 }
 
-func (m *motor) BorrarBloque(serieID int, inicio, fin int64) error {
-	return m.db.Delete(claveDatos(serieID, inicio, fin), pebbledb.Sync)
+func (m *motor) InfoBloques(serieID int) ([]almacen.InfoBloque, error) {
+	desde, hasta := cotaDatos(serieID)
+	var infos []almacen.InfoBloque
+	err := m.recorrer(desde, hasta, func(clave, valor []byte) error {
+		inicio, fin, seq, ok := parseClaveDatos(string(clave))
+		if ok {
+			infos = append(infos, almacen.InfoBloque{Inicio: inicio, Fin: fin, Seq: seq, Tamaño: int64(len(valor))})
+		}
+		return nil
+	})
+	return infos, err
+}
+
+func (m *motor) ObtenerBloque(serieID int, inicio, fin, seq int64) ([]byte, bool, error) {
+	return m.obtener(claveDatos(serieID, inicio, fin, seq))
+}
+
+func (m *motor) BorrarBloque(serieID int, inicio, fin, seq int64) error {
+	return m.db.Delete(claveDatos(serieID, inicio, fin, seq), pebbledb.Sync)
 }
 
 func (m *motor) BorrarDatosDeSerie(serieID int) error {
-	claves, err := clavesDatosYIngesta(m, serieID)
-	if err != nil {
+	batch := m.db.NewBatch()
+	defer batch.Close()
+	if err := borrarRangosDeSerie(batch, serieID); err != nil {
 		return err
 	}
-	return m.borrarClaves(claves)
+	return m.db.Apply(batch, pebbledb.Sync)
 }
 
 func (m *motor) GuardarSerie(path string, valor []byte) error {
@@ -183,12 +267,15 @@ func (m *motor) ListarSeries() (almacen.IterClave, error) {
 }
 
 func (m *motor) BorrarSerie(path string, serieID int) error {
-	claves, err := clavesDatosYIngesta(m, serieID)
-	if err != nil {
+	batch := m.db.NewBatch()
+	defer batch.Close()
+	if err := borrarRangosDeSerie(batch, serieID); err != nil {
 		return err
 	}
-	claves = append(claves, slices.Clone(claveSerie(path)))
-	return m.borrarClaves(claves)
+	if err := batch.Delete(claveSerie(path), nil); err != nil {
+		return err
+	}
+	return m.db.Apply(batch, pebbledb.Sync)
 }
 
 func (m *motor) GuardarRegla(id string, valor []byte) error {
@@ -238,6 +325,14 @@ func (m *motor) ObtenerContador() ([]byte, bool, error) {
 	return m.obtener([]byte(claveContador))
 }
 
+func (m *motor) GuardarEstadoMotor(valor []byte) error {
+	return m.db.Set([]byte(claveEstadoMotor), valor, pebbledb.Sync)
+}
+
+func (m *motor) ObtenerEstadoMotor() ([]byte, bool, error) {
+	return m.obtener([]byte(claveEstadoMotor))
+}
+
 func (m *motor) GuardarPendiente(serieID int, valor []byte) error {
 	return m.db.Set(clavePendiente(serieID), valor, pebbledb.Sync)
 }
@@ -280,39 +375,15 @@ func (m *motor) obtener(clave []byte) ([]byte, bool, error) {
 	return slices.Clone(valor), true, nil
 }
 
-func (m *motor) borrarClaves(claves [][]byte) error {
-	if len(claves) == 0 {
-		return nil
+// borrarRangosDeSerie borra la ingesta y los bloques de la serie con dos
+// DeleteRange, sin listar sus claves (46).
+func borrarRangosDeSerie(batch *pebbledb.Batch, serieID int) error {
+	desde, hasta := cotaIngesta(serieID)
+	if err := batch.DeleteRange(desde, hasta, nil); err != nil {
+		return err
 	}
-	batch := m.db.NewBatch()
-	defer batch.Close()
-	for _, clave := range claves {
-		if err := batch.Delete(clave, nil); err != nil {
-			return err
-		}
-	}
-	return m.db.Apply(batch, pebbledb.Sync)
-}
-
-func clavesDatosYIngesta(m *motor, serieID int) ([][]byte, error) {
-	var claves [][]byte
-	desdeI, hastaI := cotaIngesta(serieID)
-	err := m.recorrer(desdeI, hastaI, func(clave, _ []byte) error {
-		claves = append(claves, slices.Clone(clave))
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	desdeD, hastaD := cotaDatos(serieID)
-	err = m.recorrer(desdeD, hastaD, func(clave, _ []byte) error {
-		claves = append(claves, slices.Clone(clave))
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return claves, nil
+	desde, hasta = cotaDatos(serieID)
+	return batch.DeleteRange(desde, hasta, nil)
 }
 
 func (m *motor) listarPrefijo(desde, hasta, prefijo string) (almacen.IterClave, error) {

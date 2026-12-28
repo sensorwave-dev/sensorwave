@@ -1,7 +1,9 @@
 package compresor
 
 import (
+	"bytes"
 	"fmt"
+
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -16,42 +18,37 @@ func (c *CompresorZSTD) Comprimir(datos []byte) ([]byte, error) {
 	}
 
 	// Crear un nuevo encoder Zstd
-    encoder, err := zstd.NewWriter(nil)
-    if err != nil {
+	encoder, err := zstd.NewWriter(nil)
+	if err != nil {
 		return []byte{}, fmt.Errorf("error al crear encoder con Zstd: %v", err)
-    }
-    defer encoder.Close()
-    
+	}
+	defer encoder.Close()
+
 	// Comprimir los datos
-    comprimido := encoder.EncodeAll(datos, make([]byte, 0, len(datos)))
+	comprimido := encoder.EncodeAll(datos, make([]byte, 0, len(datos)))
 
 	// Retornar datos comprimidos
-	return comprimido, nil    
+	return comprimido, nil
 }
 
 // Descomprimir descomprime los datos usando el algoritmo Zstd.
-func (c *CompresorZSTD) Descomprimir(datos []byte) ([]byte, error) {
+func (c *CompresorZSTD) Descomprimir(datos []byte, max int) ([]byte, error) {
 
 	// Si no hay datos, retornar vacío
 	if len(datos) == 0 {
 		return []byte{}, nil
 	}
 
-	// Crear un nuevo decoder Zstd
-    decoder, err := zstd.NewReader(nil)
-    if err != nil {
-        return []byte{}, fmt.Errorf("error creando decoder co Zstd: %v", err)
-    }
-    defer decoder.Close()
-    
-	// Descomprimir los datos
-    descomprimido, err := decoder.DecodeAll(datos, []byte{})
+	// Lectura por flujo y acotada: DecodeAll reservaba lo que el bloque dijera
+	decoder, err := zstd.NewReader(bytes.NewReader(datos), zstd.WithDecoderConcurrency(1))
 	if err != nil {
-		return []byte{}, fmt.Errorf("error al descomprimir con Zstd: %v", err)
+		return []byte{}, fmt.Errorf("error creando decoder Zstd: %v", err)
 	}
+	defer decoder.Close()
 
-	// Retornar datos descomprimidos
-	return descomprimido, nil   
+	descomprimido, err := leerAcotado(decoder, max)
+	if err != nil {
+		return []byte{}, fmt.Errorf("error al descomprimir con Zstd: %w", err)
+	}
+	return descomprimido, nil
 }
-
-

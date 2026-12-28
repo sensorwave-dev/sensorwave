@@ -40,3 +40,8 @@ const (
 	// Algoritmos para datos categóricos/texto (Text)
 	Diccionario TipoCompresion = "Diccionario" // Codificación por diccionario - óptimo para texto con vocabulario limitado
 )
+
+// MaxTamañoBloque es la cantidad máxima de puntos por bloque comprimido
+// (Serie.TamañoBloque). La usan la validación de las series y los
+// descompresores, que rechazan un bloque que declare más valores (falencia 40).
+const MaxTamañoBloque = 10000

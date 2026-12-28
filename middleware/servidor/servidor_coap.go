@@ -3,58 +3,88 @@ package servidor
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/url"
 	"strings"
-	"sync"
-	"sync/atomic"
+	"time"
 
-	coap "github.com/plgd-dev/go-coap/v3"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/mux"
+	"github.com/plgd-dev/go-coap/v3/net/blockwise"
+	"github.com/plgd-dev/go-coap/v3/options"
+	"github.com/plgd-dev/go-coap/v3/pkg/runner/periodic"
+	"github.com/plgd-dev/go-coap/v3/udp"
+	udpServer "github.com/plgd-dev/go-coap/v3/udp/server"
 	"github.com/sensorwave-dev/sensorwave/middleware"
 )
 
 const LOG_COAP = "COAP"
 
-// datos de las conexiones de los observadores
-type Conexion struct {
-	conexion mux.Conn
-	token    []byte
+// TiempoTransferenciaBloques es el plazo para completar una transferencia por
+// bloques (RFC 7959). go-coap fija el vencimiento al recibir el primer bloque y
+// no lo renueva; con su valor por defecto (3 s), un mensaje de 64 KB (86
+// bloques de 1 KB) enviado desde un ESP32 por Wi-Fi no llegaba a completarse y
+// el servidor procesaba solo el último bloque. 60 s queda por debajo de
+// EXCHANGE_LIFETIME (~247 s, RFC 7252 §4.8.2).
+const TiempoTransferenciaBloques = 60 * time.Second
+
+// representacion es el último cuerpo notificado a los observadores de un
+// filtro, con su ETag. Hace falta para la transferencia por bloques de las
+// notificaciones (RFC 7959 §2.6): una notificación de más de un bloque lleva
+// solo el primero y el cliente pide el resto con un GET normal (sin Observe y
+// con un token nuevo), que el recurso responde con su representación actual.
+type representacion struct {
+	cuerpo []byte
+	etag   []byte
 }
 
-// Almacena observadores por ruta
-var (
-	valor        atomic.Int64                  // valor de observación
-	observadores = make(map[string][]Conexion) // conexiones CoAP
-	mutexCoAP    sync.Mutex                    // Mutex para proteger el acceso a `clientesPorTopico`
-)
+// nuevaRepresentacion serializa el mensaje una sola vez y calcula su ETag
+// (8 bytes de SHA-256), para que la notificación y los bloques pedidos
+// después por GET sean exactamente los mismos bytes.
+func nuevaRepresentacion(mensaje Mensaje) (representacion, error) {
+	cuerpo, err := json.Marshal(mensaje)
+	if err != nil {
+		return representacion{}, fmt.Errorf("error al serializar mensaje: %v", err)
+	}
+	h := sha256.Sum256(cuerpo)
+	return representacion{cuerpo: cuerpo, etag: h[:8]}, nil
+}
 
-// Iniciar el servidor CoAP
-func IniciarCoAP(puerto string) {
+// routerCoAP arma el router CoAP del servidor; lo comparten todos sus puertos.
+func (s *Servidor) routerCoAP() *mux.Router {
 	r := mux.NewRouter()
-	// Manejador para /sensorwave
-	r.Handle("/sensorwave", mux.HandlerFunc(manejadorCoAP))
+	r.Handle("/sensorwave", mux.HandlerFunc(s.manejadorCoAP))
 	r.DefaultHandle(mux.HandlerFunc(func(w mux.ResponseWriter, r *mux.Message) {
 		_ = w.SetResponse(codes.NotFound, message.TextPlain, bytes.NewReader([]byte("Ruta no encontrada")))
 	}))
+	return r
+}
 
-	// Iniciar el servidor en el puerto especificado
-	loggerPrint(LOG_COAP, "Servidor iniciado - Puerto: %s", puerto)
-	err := coap.ListenAndServe("udp", ":"+puerto, r)
-	if err != nil {
-		loggerFatal(LOG_COAP, "Error al iniciar el servidor: %v", err)
-	}
+// nuevoServidorCoAP crea el servidor go-coap de un puerto. go-coap atiende un
+// socket por servidor; todos usan el mismo router y el mismo estado.
+func (s *Servidor) nuevoServidorCoAP(r *mux.Router) *udpServer.Server {
+	return udp.NewServer(
+		options.WithMux(r),
+		options.WithBlockwise(true, blockwise.SZX1024, TiempoTransferenciaBloques),
+		// Ping iniciado por el servidor y cierre de los pares que no responden
+		// (monitor_coap.go); al cerrarse una conexión se borran sus
+		// observaciones (observadores_coap.go).
+		opcionMonitorCoAP{inactividad: s.cfg.InactividadCoAP},
+		// Revisión de inactividad y vencimientos cada 1 s (go-coap usa 4 s), para
+		// que los plazos del monitor se cumplan con poco desvío. Se detiene al
+		// cerrar el servidor.
+		options.WithPeriodicRunner(periodic.New(s.fin, time.Second)))
 }
 
 // handleAll maneja todas las solicitudes CoAP, independientemente de la ruta
-func manejadorCoAP(w mux.ResponseWriter, r *mux.Message) {
+func (s *Servidor) manejadorCoAP(w mux.ResponseWriter, r *mux.Message) {
 	metodo := r.Code()
 	topico, err := obtenerTopicoCoAP(r)
 	if err != nil {
-		loggerPrint(LOG_COAP, "Error - No se pudo obtener query: %v", err)
+		s.logf(LOG_COAP, "Error - No se pudo obtener query: %v", err)
 		_ = w.SetResponse(codes.BadRequest, message.TextPlain, bytes.NewReader([]byte("Error en query")))
 		return
 	}
@@ -82,23 +112,26 @@ func manejadorCoAP(w mux.ResponseWriter, r *mux.Message) {
 	switch {
 	// suscribirse
 	case metodo == codes.GET && err == nil && obs == 0:
-		manejarSuscripcionCoAP(w, r, normalizado)
+		s.manejarSuscripcionCoAP(w, r, normalizado)
 	// desuscribirse
 	case metodo == codes.GET && err == nil && obs != 0:
-		eliminarSuscripcionCoAP(w, r, normalizado)
+		s.eliminarSuscripcionCoAP(w, r, normalizado)
+	// leer la representación actual (bloques siguientes de una notificación)
+	case metodo == codes.GET:
+		s.manejarLecturaCoAP(w, normalizado)
 	// publicar
 	case metodo == codes.POST:
 		// Obtener la carga útil de la solicitud, si hay alguna
 		var mensaje Mensaje
 		cuerpo, err := r.Message.ReadBody()
 		if err != nil {
-			loggerPrint(LOG_COAP, "Error - No se pudo procesar el cuerpo: %v", err)
+			s.logf(LOG_COAP, "Error - No se pudo procesar el cuerpo: %v", err)
 			return
 		}
 
 		err = json.Unmarshal(cuerpo, &mensaje)
 		if err != nil {
-			loggerPrint(LOG_COAP, "Error - No se pudo convertir el cuerpo: %v", err)
+			s.logf(LOG_COAP, "Error - No se pudo convertir el cuerpo: %v", err)
 			_ = w.SetResponse(codes.BadRequest, message.TextPlain, bytes.NewReader([]byte("Cuerpo invalido")))
 			return
 		}
@@ -124,68 +157,59 @@ func manejadorCoAP(w mux.ResponseWriter, r *mux.Message) {
 			return
 		}
 		mensaje.Topico = mensajeTopico
-		manejarPublicacionCoAP(w, r, normalizado, mensaje)
+		s.manejarPublicacionCoAP(w, r, normalizado, mensaje)
 	default:
-		loggerPrint(LOG_COAP, "Error - Método no soportado: %v", metodo)
+		s.logf(LOG_COAP, "Error - Método no soportado: %v", metodo)
 		err := w.SetResponse(codes.MethodNotAllowed, message.TextPlain, bytes.NewReader([]byte("Método no soportado")))
 		if err != nil {
-			loggerPrint(LOG_COAP, "Error - No se pudo enviar respuesta: %v", err)
+			s.logf(LOG_COAP, "Error - No se pudo enviar respuesta: %v", err)
 		}
 	}
 }
 
 // manejarSuscripcionCoAP maneja las solicitudes GET con observe
-func manejarSuscripcionCoAP(w mux.ResponseWriter, r *mux.Message, topico string) {
+func (s *Servidor) manejarSuscripcionCoAP(w mux.ResponseWriter, r *mux.Message, topico string) {
 
 	// agrego observadores
-	mutexCoAP.Lock()
-	datosConexion := Conexion{w.Conn(), r.Token()}
-	observadores[topico] = append(observadores[topico], datosConexion)
-	loggerPrint(LOG_COAP, "Observador agregado - Tópico: %s, Total observadores: %d", topico, len(observadores[topico]))
-	mutexCoAP.Unlock()
+	s.muCoAP.Lock()
+	o := s.agregarObservador(topico, w.Conn(), r.Token())
+	total := len(s.observadores[topico])
+	s.muCoAP.Unlock()
+	if o == nil {
+		_ = w.SetResponse(codes.ServiceUnavailable, message.TextPlain, bytes.NewReader([]byte("Servidor cerrándose")))
+		return
+	}
+	s.logf(LOG_COAP, "Observador agregado - Tópico: %s, Total observadores: %d", topico, total)
 
 	// enviar respuesta
-	err := enviarRespuesta(w.Conn(), r.Token(), Mensaje{Interno: true}, valor.Add(1))
+	err := s.enviarRespuesta(w.Conn(), r.Token(), Mensaje{Interno: true}, s.valorObs.Add(1))
 	if err != nil {
-		loggerPrint(LOG_COAP, "Error - No se pudo transmitir respuesta: %v", err)
+		s.logf(LOG_COAP, "Error - No se pudo transmitir respuesta: %v", err)
 	}
 }
 
 // manejarPublicacionCoAP envía una publicación a los observadores de una ruta
-func manejarPublicacionCoAP(w mux.ResponseWriter, r *mux.Message, topico string, payload Mensaje) {
+func (s *Servidor) manejarPublicacionCoAP(w mux.ResponseWriter, r *mux.Message, topico string, payload Mensaje) {
 
 	err := w.SetResponse(codes.Created, message.TextPlain, nil)
 	if err != nil {
-		loggerPrint(LOG_COAP, "Error - No se pudo enviar respuesta: %v", err)
+		s.logf(LOG_COAP, "Error - No se pudo enviar respuesta: %v", err)
 	}
 
 	// enviar publicaciones a los protocolos
 	if payload.Original {
 		payload.Original = false
-		go enviarCoAP(LOG_COAP, payload)
-		go enviarHTTP(LOG_COAP, payload)
-		go enviarMQTT(LOG_COAP, payload)
+		s.distribuir(LOG_COAP, payload, true, true, true)
 	}
 }
 
-func eliminarSuscripcionCoAP(w mux.ResponseWriter, r *mux.Message, ruta string) {
-	err := enviarRespuesta(w.Conn(), r.Token(), Mensaje{Interno: true}, -1)
+func (s *Servidor) eliminarSuscripcionCoAP(w mux.ResponseWriter, r *mux.Message, ruta string) {
+	err := s.enviarRespuesta(w.Conn(), r.Token(), Mensaje{Interno: true}, -1)
 	if err != nil {
-		loggerPrint(LOG_COAP, "Error - No se pudo enviar respuesta: %v", err)
+		s.logf(LOG_COAP, "Error - No se pudo enviar respuesta: %v", err)
 	}
-	// quito el observador
-	mutexCoAP.Lock()
-	for i, o := range observadores[ruta] {
-		if bytes.Equal(o.token, r.Token()) {
-			observadores[ruta] = append(observadores[ruta][:i], observadores[ruta][i+1:]...)
-			break
-		}
-	}
-	// Si no hay más observadores en la ruta, eliminar la ruta
-	if len(observadores[ruta]) == 0 {
-		delete(observadores, ruta)
-	}
-	mutexCoAP.Unlock()
+	// quito el observador (y la representación, si era el último del filtro)
+	s.quitarObservadorPorToken(ruta, w.Conn(), r.Token())
 }
 
 func tipoCoAPPorQoS(qos int) message.Type {
@@ -195,28 +219,77 @@ func tipoCoAPPorQoS(qos int) message.Type {
 	return message.NonConfirmable
 }
 
-func enviarRespuesta(cc mux.Conn, token []byte, mensaje Mensaje, obs int64) error {
-	return enviarRespuestaConTipo(cc, token, mensaje, obs, message.NonConfirmable)
+// manejarLecturaCoAP responde un GET sin Observe con el último cuerpo
+// notificado a los observadores del filtro. go-coap lo parte en bloques según
+// la opción Block2 del pedido. Lo usan los clientes para obtener los bloques
+// siguientes de una notificación grande (RFC 7959 §2.6).
+func (s *Servidor) manejarLecturaCoAP(w mux.ResponseWriter, filtro string) {
+	s.muCoAP.Lock()
+	rep, ok := s.representaciones[filtro]
+	s.muCoAP.Unlock()
+	if !ok {
+		_ = w.SetResponse(codes.NotFound, message.TextPlain, bytes.NewReader([]byte("Sin representación para el tópico")))
+		return
+	}
+	err := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(rep.cuerpo),
+		message.Option{ID: message.ETag, Value: rep.etag},
+		message.Option{ID: message.MaxAge, Value: s.valorMaxAge()})
+	if err != nil {
+		s.logf(LOG_COAP, "Error - No se pudo responder la lectura de %s: %v", filtro, err)
+	}
 }
 
-func enviarRespuestaConTipo(cc mux.Conn, token []byte, mensaje Mensaje, obs int64, tipo message.Type) error {
+// valorMaxAge codifica Config.MaxAgeCoAP como opción CoAP (entero sin signo mínimo).
+func (s *Servidor) valorMaxAge() []byte {
+	v := uint32(s.cfg.MaxAgeCoAP / time.Second)
+	var b []byte
+	for v > 0 {
+		b = append([]byte{byte(v)}, b...)
+		v >>= 8
+	}
+	return b
+}
+
+func (s *Servidor) enviarRespuesta(cc mux.Conn, token []byte, mensaje Mensaje, obs int64) error {
+	return s.enviarRespuestaConTipo(cc, token, mensaje, obs, message.NonConfirmable)
+}
+
+func (s *Servidor) enviarRespuestaConTipo(cc mux.Conn, token []byte, mensaje Mensaje, obs int64, tipo message.Type) error {
+	rep, err := nuevaRepresentacion(mensaje)
+	if err != nil {
+		return err
+	}
+	return s.enviarRepresentacion(cc, token, rep, obs, tipo)
+}
+
+// enviarRepresentacion envía una notificación con un cuerpo ya serializado y
+// su ETag. Si el cuerpo supera el tamaño de bloque, go-coap envía solo el
+// primero (opción Block2) y el cliente pide el resto por GET.
+func (s *Servidor) enviarRepresentacion(cc mux.Conn, token []byte, rep representacion, obs int64, tipo message.Type) error {
+	return s.enviarRepresentacionCtx(context.Background(), cc, token, rep, obs, tipo)
+}
+
+// enviarRepresentacionCtx es enviarRepresentacion con un contexto: para una
+// notificación confirmable, go-coap espera el ACK hasta que el contexto vence
+// o se cierra la conexión.
+func (s *Servidor) enviarRepresentacionCtx(ctx context.Context, cc mux.Conn, token []byte, rep representacion, obs int64, tipo message.Type) error {
 	if cc == nil {
 		return fmt.Errorf("conexión CoAP nula")
 	}
 
-	// En CoAP/UDP no usamos el contexto de la conexión porque UDP es stateless
-	// y el contexto expira rápidamente. Usamos context.Background() para el mensaje.
-	m := cc.AcquireMessage(context.Background())
+	// No se usa el contexto de la conexión: en UDP vence enseguida.
+	m := cc.AcquireMessage(ctx)
 	defer cc.ReleaseMessage(m)
 	m.SetCode(codes.Content)
 	m.SetType(tipo)
 	m.SetToken(token)
-	mensajeBytes, err := json.Marshal(mensaje)
-	if err != nil {
-		return fmt.Errorf("error al serializar mensaje: %v", err)
-	}
-	m.SetBody(bytes.NewReader(mensajeBytes))
+	m.SetBody(bytes.NewReader(rep.cuerpo))
 	m.SetContentFormat(message.TextPlain)
+	// Max-Age (RFC 7641 §4.3.1): le indica al cliente cuándo deja de ser fresca
+	// la notificación; un cliente que cumple §3.3.1 se vuelve a registrar si
+	// pasa ese tiempo (más 5-15 s) sin notificaciones.
+	m.SetOptionUint32(message.MaxAge, uint32(s.cfg.MaxAgeCoAP/time.Second))
+	m.SetOptionBytes(message.ETag, rep.etag)
 	if obs >= 0 {
 		m.SetObserve(uint32(obs))
 	}

@@ -2,6 +2,7 @@ package tipos
 
 import (
 	"fmt"
+	"strings"
 )
 
 // TipoDatos representa el tipo de datos de una serie temporal
@@ -95,4 +96,22 @@ func (td TipoDatos) ValidarCompresion(alg TipoCompresion) error {
 	}
 	return fmt.Errorf("algoritmo de compresión '%s' no es válido para tipo de datos '%s' (algoritmos válidos: %v)",
 		alg, td, algoritmos)
+}
+
+// ParsearTipoDatos convierte un nombre de tipo, sin distinguir mayúsculas, en
+// un TipoDatos. Acepta Boolean/bool, Integer/int, Real/float/double y
+// Text/string. Devuelve false si el nombre no es un tipo conocido.
+func ParsearTipoDatos(nombre string) (TipoDatos, bool) {
+	switch strings.ToLower(strings.TrimSpace(nombre)) {
+	case "boolean", "bool":
+		return Boolean, true
+	case "integer", "int", "int64":
+		return Integer, true
+	case "real", "float", "float64", "double":
+		return Real, true
+	case "text", "string", "str":
+		return Text, true
+	default:
+		return Desconocido, false
+	}
 }

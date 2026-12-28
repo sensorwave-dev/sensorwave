@@ -777,7 +777,7 @@ func TestCompresorBloque_LZ4(t *testing.T) {
 	comprimido, err := c.Comprimir(datos)
 	require.NoError(t, err)
 
-	descomprimido, err := c.Descomprimir(comprimido)
+	descomprimido, err := c.Descomprimir(comprimido, maxBloqueTexto)
 	require.NoError(t, err)
 
 	assert.Equal(t, datos, descomprimido)
@@ -790,7 +790,7 @@ func TestCompresorBloque_ZSTD(t *testing.T) {
 	comprimido, err := c.Comprimir(datos)
 	require.NoError(t, err)
 
-	descomprimido, err := c.Descomprimir(comprimido)
+	descomprimido, err := c.Descomprimir(comprimido, maxBloqueTexto)
 	require.NoError(t, err)
 
 	assert.Equal(t, datos, descomprimido)
@@ -803,7 +803,7 @@ func TestCompresorBloque_Snappy(t *testing.T) {
 	comprimido, err := c.Comprimir(datos)
 	require.NoError(t, err)
 
-	descomprimido, err := c.Descomprimir(comprimido)
+	descomprimido, err := c.Descomprimir(comprimido, maxBloqueTexto)
 	require.NoError(t, err)
 
 	assert.Equal(t, datos, descomprimido)
@@ -816,7 +816,7 @@ func TestCompresorBloque_Gzip(t *testing.T) {
 	comprimido, err := c.Comprimir(datos)
 	require.NoError(t, err)
 
-	descomprimido, err := c.Descomprimir(comprimido)
+	descomprimido, err := c.Descomprimir(comprimido, maxBloqueTexto)
 	require.NoError(t, err)
 
 	assert.Equal(t, datos, descomprimido)
@@ -828,9 +828,10 @@ func TestCompresorBloque_Ninguna(t *testing.T) {
 
 	comprimido, err := c.Comprimir(datos)
 	require.NoError(t, err)
-	assert.Equal(t, datos, comprimido)
+	assert.Equal(t, datos, comprimido[:len(datos)], "los datos quedan como están")
+	assert.Len(t, comprimido, len(datos)+4, "más el CRC32C")
 
-	descomprimido, err := c.Descomprimir(comprimido)
+	descomprimido, err := c.Descomprimir(comprimido, maxBloqueTexto)
 	require.NoError(t, err)
 	assert.Equal(t, datos, descomprimido)
 }
@@ -870,7 +871,7 @@ func TestCompresoresBloque_DatosVacios(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, comprimido)
 
-		descomprimido, err := c.Descomprimir([]byte{})
+		descomprimido, err := c.Descomprimir([]byte{}, maxBloqueTexto)
 		require.NoError(t, err)
 		assert.Empty(t, descomprimido)
 	}
@@ -898,7 +899,7 @@ func TestCompresoresBloque_DatosGrandes(t *testing.T) {
 			comprimido, err := tc.comp.Comprimir(datos)
 			require.NoError(t, err)
 
-			descomprimido, err := tc.comp.Descomprimir(comprimido)
+			descomprimido, err := tc.comp.Descomprimir(comprimido, maxBloqueTexto)
 			require.NoError(t, err)
 
 			assert.Equal(t, datos, descomprimido)

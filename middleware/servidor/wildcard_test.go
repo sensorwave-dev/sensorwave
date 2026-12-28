@@ -17,6 +17,10 @@ func TestCoincidePatron(t *testing.T) {
 		{topico: "casa/sala/temp", patron: "casa/#/temp", espera: false, motivo: "# en medio"},
 		{topico: "casa/sala/temp", patron: "casa/te+mp", espera: false, motivo: "+ no es segmento completo"},
 		{topico: "casa/sala/temp", patron: "casa/te#mp", espera: false, motivo: "# no es segmento completo"},
+		{topico: "casa", patron: "casa/#", espera: true, motivo: "# incluye al padre"},
+		{topico: "$SYS/broker/uptime", patron: "#", espera: false, motivo: "# inicial no alcanza a $"},
+		{topico: "swctl/nodos/n1/consulta/solicitud/1", patron: "#", espera: false, motivo: "# inicial no alcanza a swctl"},
+		{topico: "swctl/nodos/n1", patron: "swctl/#", espera: true, motivo: "nombrando swctl coincide"},
 	}
 
 	for _, caso := range casos {

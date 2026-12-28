@@ -32,9 +32,13 @@ func (me *GestorBorde) ListarSeries() ([]string, error) {
 	return series, nil
 }
 
-// ListarSeriesPorPath retorna todas las series que coincidan con un patrón de path
-// Soporta wildcards: "dispositivo_001/*" o "*/temperatura"
+// ListarSeriesPorPath retorna todas las series que coincidan con un patrón de path.
+// Usa comodines MQTT: "dispositivo_001/#" o "+/temperatura" (ver tipos.CoincidePath).
+// Un patrón con '*' o mal formado devuelve error.
 func (me *GestorBorde) ListarSeriesPorPath(pathPattern string) ([]tipos.Serie, error) {
+	if err := tipos.ValidarPatron(pathPattern); err != nil {
+		return nil, err
+	}
 	me.cache.mu.RLock()
 	defer me.cache.mu.RUnlock()
 

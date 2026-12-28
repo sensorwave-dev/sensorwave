@@ -113,10 +113,14 @@ func CrearClienteS3(cfg ConfiguracionS3) (*s3.Client, error) {
 	}), nil
 }
 
-// GenerarClaveS3Datos genera la clave para un bloque de datos en S3
-// Formato: {nodoID}/{serieId}_{tiempoInicio}_{tiempoFin}
-func GenerarClaveS3Datos(nodoID string, serieId int, tiempoInicio, tiempoFin int64) string {
-	return fmt.Sprintf("%s/%010d_%020d_%020d", nodoID, serieId, tiempoInicio, tiempoFin)
+// GenerarClaveS3Datos genera la clave para un bloque de datos en S3.
+// Formato: {nodoID}/{serieId}_{tiempoFin}_{tiempoInicio}_{seq}. Empieza por el
+// final para poder listar solo los bloques que terminan desde un instante, sin
+// recorrer todo el historial de la serie (57). La secuencia
+// distingue dos bloques del mismo tramo y decide cuál vale si un tiempo está
+// en los dos (N20).
+func GenerarClaveS3Datos(nodoID string, serieId int, tiempoInicio, tiempoFin, seq int64) string {
+	return fmt.Sprintf("%s/%010d_%020d_%020d_%020d", nodoID, serieId, tiempoFin, tiempoInicio, seq)
 }
 
 // GenerarPrefijoS3Serie genera el prefijo para listar/eliminar datos de una serie
@@ -125,34 +129,34 @@ func GenerarPrefijoS3Serie(nodoID string, serieId int) string {
 	return fmt.Sprintf("%s/%010d_", nodoID, serieId)
 }
 
-// ParsearClaveS3Datos extrae los componentes de una clave S3
-// Entrada: {nodoID}/{serieId}_{tiempoInicio}_{tiempoFin}
-// Retorna serieId, tiempoInicio, tiempoFin o error si el formato es inválido
-func ParsearClaveS3Datos(clave string) (serieId int, tiempoInicio, tiempoFin int64, err error) {
+// ParsearClaveS3Datos extrae los componentes de una clave de datos.
+// Entrada: {nodoID}/{serieId}_{tiempoFin}_{tiempoInicio}_{seq}. Son inválidas
+// las de formatos anteriores: sin secuencia (N20) o con el inicio primero (57).
+func ParsearClaveS3Datos(clave string) (serieId int, tiempoInicio, tiempoFin, seq int64, err error) {
 	partes := strings.Split(clave, "/")
 	if len(partes) != 2 {
-		return 0, 0, 0, fmt.Errorf("formato de clave inválido: %s", clave)
+		return 0, 0, 0, 0, fmt.Errorf("formato de clave inválido: %s", clave)
 	}
 
 	componentes := strings.Split(partes[1], "_")
-	if len(componentes) != 3 {
-		return 0, 0, 0, fmt.Errorf("formato de nombre inválido: %s", partes[1])
+	if len(componentes) != 4 {
+		return 0, 0, 0, 0, fmt.Errorf("formato de nombre inválido: %s", partes[1])
 	}
 
-	serieId64, err := strconv.ParseInt(strings.TrimLeft(componentes[0], "0"), 10, 32)
-	if err != nil && componentes[0] != "0000000000" {
-		return 0, 0, 0, fmt.Errorf("error parseando serieId: %v", err)
+	serieId64, err := strconv.ParseInt(componentes[0], 10, 32)
+	if err != nil {
+		return 0, 0, 0, 0, fmt.Errorf("error parseando serieId: %v", err)
 	}
-
-	tiempoInicio, err = strconv.ParseInt(strings.TrimLeft(componentes[1], "0"), 10, 64)
-	if err != nil && componentes[1] != strings.Repeat("0", 20) {
-		return 0, 0, 0, fmt.Errorf("error parseando tiempoInicio: %v", err)
+	var numeros [3]int64
+	for i, nombre := range []string{"tiempoFin", "tiempoInicio", "seq"} {
+		numeros[i], err = strconv.ParseInt(componentes[i+1], 10, 64)
+		if err != nil {
+			return 0, 0, 0, 0, fmt.Errorf("error parseando %s: %v", nombre, err)
+		}
 	}
-
-	tiempoFin, err = strconv.ParseInt(strings.TrimLeft(componentes[2], "0"), 10, 64)
-	if err != nil && componentes[2] != strings.Repeat("0", 20) {
-		return 0, 0, 0, fmt.Errorf("error parseando tiempoFin: %v", err)
+	fin, inicio := numeros[0], numeros[1]
+	if fin < inicio {
+		return 0, 0, 0, 0, fmt.Errorf("el bloque termina antes de empezar: %s", clave)
 	}
-
-	return int(serieId64), tiempoInicio, tiempoFin, nil
+	return int(serieId64), inicio, fin, numeros[2], nil
 }

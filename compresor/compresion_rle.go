@@ -46,7 +46,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"math"
+
+	"github.com/sensorwave-dev/sensorwave/tipos"
 )
 
 // CompresorRLEGenerico implementa el algoritmo de compresión RLE para tipos comparables
@@ -120,6 +123,9 @@ func (c *CompresorRLEGenerico[T]) Descomprimir(datos []byte) ([]T, error) {
 		if err != nil {
 			return nil, fmt.Errorf("error al leer valor: %v", err)
 		}
+		if len(resultados)+int(cantidad) > tipos.MaxTamañoBloque {
+			return nil, corrupto("más de %d valores", tipos.MaxTamañoBloque)
+		}
 
 		for i := 0; i < int(cantidad); i++ {
 			resultados = append(resultados, valor)
@@ -174,8 +180,11 @@ func leerValor[T any](buffer *bytes.Reader) (T, error) {
 			return any("").(T), nil
 		}
 
+		if int(longitud) > buffer.Len() {
+			return valor, corrupto("texto de %d bytes con %d bytes restantes", longitud, buffer.Len())
+		}
 		strBytes := make([]byte, longitud)
-		if _, err := buffer.Read(strBytes); err != nil {
+		if _, err := io.ReadFull(buffer, strBytes); err != nil {
 			return valor, err
 		}
 

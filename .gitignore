@@ -2,6 +2,7 @@
 **/*.db/
 RESUMEN_SELECT.md
 /test/
-/test_elektron/
-/test_almacenamiento/
+/benchmarks/
 /sensorwave-mqtt/
+AUDITORIA_BENCHMARKS.md
+BENCHMARKING.md

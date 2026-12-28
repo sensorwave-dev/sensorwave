@@ -114,6 +114,9 @@ func DescompresionDeltaDeltaTiempo(datos []byte) ([]int64, error) {
 	tiempoAnterior := segundoTiempo
 
 	for offset < len(datos) {
+		if len(resultado) >= tipos.MaxTamañoBloque {
+			return nil, corrupto("más de %d tiempos", tipos.MaxTamañoBloque)
+		}
 		if offset+1 > len(datos) {
 			break
 		}

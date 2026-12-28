@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"io"
+
+	"github.com/sensorwave-dev/sensorwave/tipos"
 )
 
 // CompresorNingunoGenerico implementa serialización sin compresión para cualquier tipo
@@ -104,6 +107,9 @@ func (c *CompresorNingunoGenerico[T]) Descomprimir(datos []byte) ([]T, error) {
 			return nil, fmt.Errorf("datos corruptos: tamaño no múltiplo de 8 para int64")
 		}
 		numValores := len(datos) / 8
+		if numValores > tipos.MaxTamañoBloque {
+			return nil, corrupto("%d valores (máximo %d)", numValores, tipos.MaxTamañoBloque)
+		}
 		resultados := make([]T, numValores)
 		for i := 0; i < numValores; i++ {
 			var v int64
@@ -120,6 +126,9 @@ func (c *CompresorNingunoGenerico[T]) Descomprimir(datos []byte) ([]T, error) {
 			return nil, fmt.Errorf("datos corruptos: tamaño no múltiplo de 8 para float64")
 		}
 		numValores := len(datos) / 8
+		if numValores > tipos.MaxTamañoBloque {
+			return nil, corrupto("%d valores (máximo %d)", numValores, tipos.MaxTamañoBloque)
+		}
 		resultados := make([]T, numValores)
 		for i := 0; i < numValores; i++ {
 			var v float64
@@ -132,6 +141,9 @@ func (c *CompresorNingunoGenerico[T]) Descomprimir(datos []byte) ([]T, error) {
 
 	case bool:
 		// bool: 1 byte por valor
+		if len(datos) > tipos.MaxTamañoBloque {
+			return nil, corrupto("%d valores (máximo %d)", len(datos), tipos.MaxTamañoBloque)
+		}
 		resultados := make([]T, len(datos))
 		for i := 0; i < len(datos); i++ {
 			b, err := buffer.ReadByte()
@@ -146,6 +158,9 @@ func (c *CompresorNingunoGenerico[T]) Descomprimir(datos []byte) ([]T, error) {
 		// string: [longitud:2 bytes][datos]
 		resultados := make([]T, 0)
 		for buffer.Len() > 0 {
+			if len(resultados) >= tipos.MaxTamañoBloque {
+				return nil, corrupto("más de %d valores", tipos.MaxTamañoBloque)
+			}
 			// Leer longitud
 			var longitud uint16
 			if err := binary.Read(buffer, binary.LittleEndian, &longitud); err != nil {
@@ -158,9 +173,12 @@ func (c *CompresorNingunoGenerico[T]) Descomprimir(datos []byte) ([]T, error) {
 				continue
 			}
 
-			// Leer string
+			// Leer string (lectura completa: Read devolvía menos bytes sin error)
+			if int(longitud) > buffer.Len() {
+				return nil, corrupto("texto de %d bytes con %d bytes restantes", longitud, buffer.Len())
+			}
 			strBytes := make([]byte, longitud)
-			if _, err := buffer.Read(strBytes); err != nil {
+			if _, err := io.ReadFull(buffer, strBytes); err != nil {
 				return nil, fmt.Errorf("error leyendo string: %v", err)
 			}
 
