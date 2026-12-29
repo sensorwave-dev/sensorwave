@@ -49,10 +49,9 @@ func TestN20_S3GanaLaMayorSecuencia(t *testing.T) {
 	for range 50 {
 		mediciones, err := m.consultarDatosS3(t.Context(), tipos.Nodo{NodoID: "nodo1"}, serie, 0, 3000)
 		require.NoError(t, err)
-		res := m.combinarResultadosTabular(mediciones, tipos.ResultadoConsultaRango{}, "inv/temp")
-		for i, tiempo := range res.Tiempos {
-			if tiempo == 1002 {
-				require.Equal(t, int64(21), res.Valores[i][0])
+		for _, med := range combinarMediciones(mediciones, nil) {
+			if med.Tiempo == 1002 {
+				require.Equal(t, int64(21), med.Valor)
 			}
 		}
 	}

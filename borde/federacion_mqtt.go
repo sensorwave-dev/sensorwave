@@ -2,8 +2,8 @@ package borde
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log"
 	"maps"
@@ -52,9 +52,11 @@ type federacionMQTT struct {
 	conectada       chan struct{} // Se cierra en la primera suscripción
 	primeraConexion sync.Once
 
-	// Consultas canceladas por el despachador (MVP con TTL)
+	// Consultas canceladas por el despachador (con TTL: la cancelación puede
+	// llegar antes que la solicitud) y las que se están respondiendo.
 	canceladasMu sync.Mutex
-	canceladas   map[string]time.Time // idConsulta -> timestamp
+	canceladas   map[string]time.Time          // idConsulta -> timestamp
+	enCurso      map[string]context.CancelFunc // idConsulta -> cortar
 
 	// Comandos ya recibidos, hasta su vencimiento: QoS 1 puede entregar dos
 	// veces el mismo comando, y el segundo no se vuelve a ejecutar.
@@ -79,6 +81,7 @@ func (me *GestorBorde) iniciarFederacionMQTT(broker string) (*federacionMQTT, er
 		finalizado: make(chan struct{}),
 		conectada:  make(chan struct{}),
 		canceladas: make(map[string]time.Time),
+		enCurso:    make(map[string]context.CancelFunc),
 		comandos:   make(map[string]*comandoRecibido),
 	}
 
@@ -183,196 +186,6 @@ func (f *federacionMQTT) manejarMensaje(_ mqtt.Client, msg mqtt.Message) {
 	}
 }
 
-// ============================================================================
-// CONSULTAS
-// ============================================================================
-
-func (f *federacionMQTT) manejarCancelacion(idConsulta string) {
-	if idConsulta == "" {
-		return
-	}
-	f.canceladasMu.Lock()
-	f.canceladas[idConsulta] = time.Now()
-	f.canceladasMu.Unlock()
-}
-
-func (f *federacionMQTT) consultaCancelada(idConsulta string) bool {
-	f.canceladasMu.Lock()
-	defer f.canceladasMu.Unlock()
-	_, ok := f.canceladas[idConsulta]
-	return ok
-}
-
-func (f *federacionMQTT) manejarConsulta(payload []byte, idConsulta string) {
-	// Corre en su propia goroutine: un pánico (por ejemplo, un bloque corrupto
-	// en un camino sin validar) tiraba abajo el nodo completo (falencia 41).
-	// Se convierte en una respuesta de error para el despachador.
-	var idDespachador string
-	defer func() {
-		if r := recover(); r != nil {
-			log.Printf("[federación] Error interno en la consulta %s: %v", idConsulta, r)
-			f.publicarErrorConsulta(idDespachador, idConsulta, "consulta_error", fmt.Sprintf("error interno: %v", r))
-		}
-	}()
-
-	if f.consultaCancelada(idConsulta) {
-		return
-	}
-
-	var solicitud tipos.SolicitudControlConsulta
-	if err := json.Unmarshal(payload, &solicitud); err != nil {
-		f.publicarErrorConsulta("", idConsulta, "parse_error", err.Error())
-		return
-	}
-	idDespachador = solicitud.IDDespachador
-	if idDespachador == "" {
-		f.publicarErrorConsulta("", idConsulta, "reply_to_faltante", "id_despachador es requerido")
-		return
-	}
-
-	resultado, err := f.ejecutarConsulta(solicitud)
-	if err != nil {
-		if f.consultaCancelada(idConsulta) {
-			return
-		}
-		f.publicarErrorConsulta(idDespachador, idConsulta, codigoErrorConsulta(err), err.Error())
-		return
-	}
-
-	if f.consultaCancelada(idConsulta) {
-		return
-	}
-
-	parteJSON, err := serializarResultadoControl(resultado)
-	if err != nil {
-		f.publicarErrorConsulta(idDespachador, idConsulta, "serializacion_error", err.Error())
-		return
-	}
-
-	parte := tipos.RespuestaControlConsultaParte{
-		Version:       1,
-		IDConsulta:    idConsulta,
-		IDNodo:        f.gestor.nodoID,
-		IndiceParte:   0,
-		EsUltimaParte: true,
-		Resultado:     parteJSON,
-	}
-	parteBytes, _ := json.Marshal(parte)
-
-	topicoParte := tipos.ConstruirTopicoConsultaParte(idDespachador, idConsulta, 0)
-	token := f.cliente.Publish(topicoParte, 1, false, parteBytes)
-	if token.Wait() && token.Error() != nil {
-		f.publicarErrorConsulta(idDespachador, idConsulta, "publicacion_error", token.Error().Error())
-	}
-}
-
-func (f *federacionMQTT) ejecutarConsulta(solicitud tipos.SolicitudControlConsulta) (any, error) {
-	args := solicitud.Argumentos
-	switch solicitud.TipoConsulta {
-	case tipos.ConsultaRango:
-		tiempoInicio := time.Unix(0, args.TiempoInicio)
-		tiempoFin := time.Unix(0, args.TiempoFin)
-		return f.gestor.ConsultarRango(args.Serie, tiempoInicio, tiempoFin)
-	case tipos.ConsultaUltimo:
-		var tInicio, tFin *time.Time
-		if args.TiempoInicioPtr != nil {
-			t := time.Unix(0, *args.TiempoInicioPtr)
-			tInicio = &t
-		}
-		if args.TiempoFinPtr != nil {
-			t := time.Unix(0, *args.TiempoFinPtr)
-			tFin = &t
-		}
-		return f.gestor.ConsultarUltimoPunto(args.Serie, tInicio, tFin)
-	case tipos.ConsultaAgregacion:
-		tiempoInicio := time.Unix(0, args.TiempoInicio)
-		tiempoFin := time.Unix(0, args.TiempoFin)
-		return f.gestor.ConsultarAgregacion(args.Serie, tiempoInicio, tiempoFin, args.Agregaciones)
-	case tipos.ConsultaAgregacionTemporal:
-		tiempoInicio := time.Unix(0, args.TiempoInicio)
-		tiempoFin := time.Unix(0, args.TiempoFin)
-		intervalo := time.Duration(args.Intervalo)
-		return f.gestor.ConsultarAgregacionTemporal(args.Serie, tiempoInicio, tiempoFin, args.Agregaciones, intervalo)
-	default:
-		return nil, fmt.Errorf("tipo de consulta no soportado: %s", solicitud.TipoConsulta)
-	}
-}
-
-// codigoErrorConsulta distingue «sin datos» y «serie no encontrada» de una
-// falla del nodo: el despachador no marca el nodo como no disponible por
-// ellos (38).
-func codigoErrorConsulta(err error) string {
-	switch {
-	case errors.Is(err, errSinDatos):
-		return tipos.CodigoConsultaSinDatos
-	case errors.Is(err, errSerieNoEncontrada):
-		return tipos.CodigoConsultaSerieNoEncontrada
-	}
-	return "consulta_error"
-}
-
-func (f *federacionMQTT) publicarErrorConsulta(idDespachador, idConsulta, codigo, mensaje string) {
-	errResp := tipos.RespuestaControlConsultaError{
-		Version:    1,
-		IDConsulta: idConsulta,
-		IDNodo:     f.gestor.nodoID,
-		Codigo:     codigo,
-		Mensaje:    mensaje,
-	}
-	payload, _ := json.Marshal(errResp)
-	if idDespachador == "" {
-		log.Printf("Error de consulta %s sin id_despachador (%s: %s); no se publica respuesta", idConsulta, codigo, mensaje)
-		return
-	}
-	topico := tipos.ConstruirTopicoConsultaError(idDespachador, idConsulta)
-	f.cliente.Publish(topico, 1, false, payload)
-}
-
-// serializarResultadoControl codifica el resultado a JSON, convirtiendo NaN a null
-// en agregaciones (JSON estándar no admite NaN).
-func serializarResultadoControl(resultado any) ([]byte, error) {
-	switch r := resultado.(type) {
-	case tipos.ResultadoAgregacion:
-		type out struct {
-			Series             []string               `json:"Series"`
-			Agregaciones       []tipos.TipoAgregacion `json:"Agregaciones"`
-			Valores            [][]tipos.FloatNulo    `json:"Valores"`
-			NodosNoDisponibles []string               `json:"NodosNoDisponibles,omitempty"`
-		}
-		o := out{Series: r.Series, Agregaciones: r.Agregaciones, NodosNoDisponibles: r.NodosNoDisponibles}
-		o.Valores = make([][]tipos.FloatNulo, len(r.Valores))
-		for i := range r.Valores {
-			o.Valores[i] = make([]tipos.FloatNulo, len(r.Valores[i]))
-			for j := range r.Valores[i] {
-				o.Valores[i][j] = tipos.FloatNulo(r.Valores[i][j])
-			}
-		}
-		return json.Marshal(o)
-	case tipos.ResultadoAgregacionTemporal:
-		type out struct {
-			Series             []string               `json:"Series"`
-			Tiempos            []int64                `json:"Tiempos"`
-			Agregaciones       []tipos.TipoAgregacion `json:"Agregaciones"`
-			Valores            [][][]tipos.FloatNulo  `json:"Valores"`
-			NodosNoDisponibles []string               `json:"NodosNoDisponibles,omitempty"`
-		}
-		o := out{Series: r.Series, Tiempos: r.Tiempos, Agregaciones: r.Agregaciones, NodosNoDisponibles: r.NodosNoDisponibles}
-		o.Valores = make([][][]tipos.FloatNulo, len(r.Valores))
-		for i := range r.Valores {
-			o.Valores[i] = make([][]tipos.FloatNulo, len(r.Valores[i]))
-			for j := range r.Valores[i] {
-				o.Valores[i][j] = make([]tipos.FloatNulo, len(r.Valores[i][j]))
-				for k := range r.Valores[i][j] {
-					o.Valores[i][j][k] = tipos.FloatNulo(r.Valores[i][j][k])
-				}
-			}
-		}
-		return json.Marshal(o)
-	default:
-		return json.Marshal(resultado)
-	}
-}
-
 // limpiarCancelaciones elimina entradas de cancelación vencidas.
 func (f *federacionMQTT) limpiarCancelaciones() {
 	defer f.wg.Done()
@@ -453,7 +266,7 @@ func (f *federacionMQTT) manejarComando(payload []byte, idComando string) {
 	datos, err := json.Marshal(respuesta)
 	if err != nil {
 		datos, _ = json.Marshal(tipos.RespuestaControlComando{
-			Version: 1, IDComando: idComando, IDNodo: f.gestor.nodoID,
+			IDComando: idComando, IDNodo: f.gestor.nodoID,
 			Estado: 500, Mensaje: fmt.Sprintf("error al serializar la respuesta: %v", err),
 		})
 	}

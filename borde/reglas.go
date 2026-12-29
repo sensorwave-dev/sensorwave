@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/sensorwave-dev/sensorwave/almacen"
+	calculo "github.com/sensorwave-dev/sensorwave/internal/agregacion"
 	"github.com/sensorwave-dev/sensorwave/tipos"
 )
 
@@ -321,49 +322,7 @@ func (mr *MotorReglas) registrarEjecutoresPorDefecto() {
 // Función pública para ser usada por consultas y reglas.
 // Solo soporta agregaciones numéricas: promedio, maximo, minimo, suma, count.
 func CalcularAgregacionSimple(valores []float64, agregacion TipoAgregacion) (float64, error) {
-	if len(valores) == 0 {
-		return 0, fmt.Errorf("no hay valores para agregar")
-	}
-
-	switch agregacion {
-	case AgregacionPromedio:
-		suma := 0.0
-		for _, v := range valores {
-			suma += v
-		}
-		return suma / float64(len(valores)), nil
-
-	case AgregacionMaximo:
-		maximo := valores[0]
-		for _, v := range valores[1:] {
-			if v > maximo {
-				maximo = v
-			}
-		}
-		return maximo, nil
-
-	case AgregacionMinimo:
-		minimo := valores[0]
-		for _, v := range valores[1:] {
-			if v < minimo {
-				minimo = v
-			}
-		}
-		return minimo, nil
-
-	case AgregacionSuma:
-		suma := 0.0
-		for _, v := range valores {
-			suma += v
-		}
-		return suma, nil
-
-	case AgregacionConteo:
-		return float64(len(valores)), nil
-
-	default:
-		return 0, fmt.Errorf("tipo de agregación no soportado: %s", agregacion)
-	}
+	return calculo.Simple(valores, agregacion)
 }
 
 // aplicarOperador compara dos valores. Con tipos incompatibles devuelve false sin

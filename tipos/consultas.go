@@ -24,23 +24,6 @@ const (
 // STRUCTS DE CONSULTA COMPARTIDOS
 // ============================================================================
 
-// SolicitudConsultaRango representa una solicitud de consulta por rango de tiempo
-type SolicitudConsultaRango struct {
-	Serie        string
-	TiempoInicio int64 // Unix nanosegundos
-	TiempoFin    int64 // Unix nanosegundos
-}
-
-// SolicitudConsultaPunto representa una solicitud de último punto
-// Los campos TiempoInicio y TiempoFin son opcionales:
-//   - Si ambos son nil: retorna el último punto absoluto de cada serie
-//   - Si se especifican: retorna el último punto dentro del rango temporal
-type SolicitudConsultaPunto struct {
-	Serie        string
-	TiempoInicio *int64 // nil = sin límite inferior (Unix nanosegundos)
-	TiempoFin    *int64 // nil = sin límite superior (Unix nanosegundos)
-}
-
 // ResultadoConsultaPunto representa el último punto de múltiples series en formato columnar.
 // Cada serie tiene su último punto (timestamp y valor).
 // Series sin datos son excluidas del resultado.
@@ -50,7 +33,7 @@ type ResultadoConsultaPunto struct {
 	Valores            []any    // Valor del punto por serie
 	Nodos              []string // Nodo de cada elemento de Series (solo en consultas globales): dos nodos pueden tener el mismo path
 	NodosNoDisponibles []string // IDs de nodos que no respondieron (solo en consultas globales)
-	SeriesIncompletas  []string // Series con datos de S3 que no se pudieron leer (solo en consultas globales)
+	SeriesIncompletas  []string // Series a las que les pueden faltar datos: su nodo no respondió o se cortó, o no se pudo leer S3 (solo en consultas globales)
 }
 
 // ResultadoConsultaRango representa el resultado de una consulta de rango en formato tabular.
@@ -62,36 +45,7 @@ type ResultadoConsultaRango struct {
 	Valores            [][]any  // Matriz [fila][columna], nil = valor faltante
 	Nodos              []string // Nodo de cada elemento de Series (solo en consultas globales): dos nodos pueden tener el mismo path
 	NodosNoDisponibles []string // IDs de nodos que no respondieron (solo en consultas globales)
-	SeriesIncompletas  []string // Series con datos de S3 que no se pudieron leer (solo en consultas globales)
-}
-
-// RespuestaConsultaRango respuesta con resultado tabular de consulta por rango
-type RespuestaConsultaRango struct {
-	Resultado ResultadoConsultaRango
-	Error     string
-}
-
-// RespuestaConsultaPunto respuesta con resultado de consulta de último punto en formato columnar
-type RespuestaConsultaPunto struct {
-	Resultado ResultadoConsultaPunto
-	Error     string
-}
-
-// SolicitudConsultaAgregacion representa una solicitud de agregación (soporta múltiples)
-type SolicitudConsultaAgregacion struct {
-	Serie        string
-	TiempoInicio int64            // Unix nanosegundos
-	TiempoFin    int64            // Unix nanosegundos
-	Agregaciones []TipoAgregacion // Lista de agregaciones a calcular
-}
-
-// SolicitudConsultaAgregacionTemporal representa una solicitud de downsampling (soporta múltiples)
-type SolicitudConsultaAgregacionTemporal struct {
-	Serie        string
-	TiempoInicio int64            // Unix nanosegundos
-	TiempoFin    int64            // Unix nanosegundos
-	Agregaciones []TipoAgregacion // Lista de agregaciones a calcular
-	Intervalo    int64            // Duration en nanosegundos
+	SeriesIncompletas  []string // Series a las que les pueden faltar datos: su nodo no respondió o se cortó, o no se pudo leer S3 (solo en consultas globales)
 }
 
 // ResultadoAgregacion representa el resultado columnar de múltiples agregaciones.
@@ -103,13 +57,7 @@ type ResultadoAgregacion struct {
 	Valores            [][]float64      // Matriz [agregacion][serie]
 	Nodos              []string         // Nodo de cada elemento de Series (solo en consultas globales): dos nodos pueden tener el mismo path
 	NodosNoDisponibles []string         // IDs de nodos que no respondieron (solo en consultas globales)
-	SeriesIncompletas  []string         // Series con datos de S3 que no se pudieron leer (solo en consultas globales)
-}
-
-// RespuestaConsultaAgregacion respuesta con resultado de agregación columnar
-type RespuestaConsultaAgregacion struct {
-	Resultado ResultadoAgregacion
-	Error     string
+	SeriesIncompletas  []string         // Series a las que les pueden faltar datos: su nodo no respondió o se cortó, o no se pudo leer S3 (solo en consultas globales)
 }
 
 // ResultadoAgregacionTemporal representa el resultado de agregaciones temporales en formato matricial.
@@ -125,13 +73,7 @@ type ResultadoAgregacionTemporal struct {
 	Valores            [][][]float64    // Matriz [agregacion][bucket][serie], math.NaN() = sin datos
 	Nodos              []string         // Nodo de cada elemento de Series (solo en consultas globales): dos nodos pueden tener el mismo path
 	NodosNoDisponibles []string         // IDs de nodos que no respondieron (solo en consultas globales)
-	SeriesIncompletas  []string         // Series con datos de S3 que no se pudieron leer (solo en consultas globales)
-}
-
-// RespuestaConsultaAgregacionTemporal respuesta con resultado de downsampling en formato matricial
-type RespuestaConsultaAgregacionTemporal struct {
-	Resultado ResultadoAgregacionTemporal
-	Error     string
+	SeriesIncompletas  []string         // Series a las que les pueden faltar datos: su nodo no respondió o se cortó, o no se pudo leer S3 (solo en consultas globales)
 }
 
 // ============================================================================

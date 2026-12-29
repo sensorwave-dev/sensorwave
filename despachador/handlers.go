@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"time"
 
@@ -135,7 +136,7 @@ func HandlerConsultarRango(gestor *GestorDespachador) http.HandlerFunc {
 			Series:             resultado.Series,
 			Nodos:              resultado.Nodos,
 			Tiempos:            resultado.Tiempos,
-			Valores:            resultado.Valores,
+			Valores:            matrizParaJSON(resultado.Valores),
 			NodosNoDisponibles: resultado.NodosNoDisponibles,
 			SeriesIncompletas:  resultado.SeriesIncompletas,
 		}
@@ -182,7 +183,7 @@ func HandlerConsultarUltimo(gestor *GestorDespachador) http.HandlerFunc {
 			Series:             resultado.Series,
 			Nodos:              resultado.Nodos,
 			Tiempos:            resultado.Tiempos,
-			Valores:            resultado.Valores,
+			Valores:            filaParaJSON(resultado.Valores),
 			NodosNoDisponibles: resultado.NodosNoDisponibles,
 			SeriesIncompletas:  resultado.SeriesIncompletas,
 		}
@@ -434,4 +435,22 @@ func serieToResponse(si SerieInfo) SerieResponse {
 		CompresionBytes:      si.CompresionBytes,
 		CompresionBloque:     si.CompresionBloque,
 	}
+}
+
+// filaParaJSON cambia por nulo los valores que JSON no puede representar: con
+// uno solo, la respuesta entera salía vacía.
+func filaParaJSON(fila []any) []any {
+	for i, valor := range fila {
+		if f, ok := valor.(float64); ok && (math.IsNaN(f) || math.IsInf(f, 0)) {
+			fila[i] = nil
+		}
+	}
+	return fila
+}
+
+func matrizParaJSON(filas [][]any) [][]any {
+	for _, fila := range filas {
+		filaParaJSON(fila)
+	}
+	return filas
 }

@@ -309,8 +309,8 @@ func consultarPorFederacion(t *testing.T, direccion, nodoID, serie string) {
 	token = cliente.Subscribe("swctl/despachadores/#", 1, func(_ mqtt.Client, m mqtt.Message) { respuesta <- string(m.Payload()) })
 	require.True(t, token.WaitTimeout(enseguida))
 	solicitud, err := json.Marshal(tipos.SolicitudControlConsulta{
-		Version: 1, IDConsulta: "q1", IDNodo: nodoID, IDDespachador: "d1",
-		TipoConsulta: tipos.ConsultaUltimo, Argumentos: tipos.ConsultaArgs{Serie: serie},
+		IDConsulta: "q1", IDNodo: nodoID, IDDespachador: "d1",
+		TipoConsulta: tipos.ConsultaUltimo, Argumentos: tipos.ConsultaArgs{Series: []string{serie}},
 	})
 	require.NoError(t, err)
 	cliente.Publish("swctl/nodos/"+nodoID+"/consulta/solicitud/q1", 1, false, solicitud)

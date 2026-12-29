@@ -144,15 +144,11 @@ func gestorLimites(n int, almacen *s3Memoria) *GestorDespachador {
 	return &GestorDespachador{
 		nodos:        map[string]*tipos.Nodo{"nodo1": nodo},
 		s3:           almacen,
-		clienteBorde: &mockClienteBorde{err: errSinDatosPrueba},
+		clienteBorde: &mockClienteBorde{},
 		config:       tipos.ConfiguracionS3{Bucket: "prueba"},
 		lugares:      nuevosLugares(maxDescargasPorDefecto),
 	}
 }
-
-var errSinDatosPrueba = errorDeConsultaBorde(tipos.RespuestaControlConsultaError{
-	Codigo: tipos.CodigoConsultaSinDatos, Mensaje: "sin datos",
-})
 
 // agregarBloque guarda un bloque con los tiempos desde, desde+1, … y valor fijo.
 func agregarBloque(t *testing.T, m *s3Memoria, serie, seq int, desde int64, cantidad int, valor int64) string {
@@ -316,7 +312,7 @@ func TestParcial_S3SinRespuesta(t *testing.T) {
 
 	// LAST con S3 caído y el nodo en línea: vale el del nodo, con aviso.
 	almacen.falla = caido
-	m.clienteBorde = &mockClienteBorde{respuestaPunto: &tipos.RespuestaConsultaPunto{Resultado: tipos.ResultadoConsultaPunto{
+	m.clienteBorde = &mockClienteBorde{respuestaPunto: &respuestaPuntoPrueba{Resultado: tipos.ResultadoConsultaPunto{
 		Series: []string{"inv/s1/temp"}, Tiempos: []int64{50}, Valores: []any{int64(3)},
 	}}}
 	ultimo, err := m.ConsultarUltimoPunto(t.Context(), "inv/s1/temp", nil, nil)

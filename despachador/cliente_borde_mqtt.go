@@ -1,12 +1,12 @@
 package despachador
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
-	"math"
 	"os"
 	"strings"
 	"sync"
@@ -16,8 +16,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/sensorwave-dev/sensorwave/tipos"
 )
-
-const timeoutConsultaDefault = 30 * time.Second
 
 // maxEsperaReconexion es la espera más larga entre dos intentos de reconexión
 // con el broker. Sin fijarla, paho llega a 10 minutos (N24).
@@ -32,13 +30,39 @@ type clienteBordeMQTT struct {
 	mu            sync.Mutex
 }
 
+// consultaPendiente guarda los mensajes de un nodo hasta que los lee quien hizo
+// la consulta: el callback de MQTT no puede esperar.
 type consultaPendiente struct {
-	idConsulta string
-	partes     []json.RawMessage
-	fin        chan struct{}
-	finOnce    sync.Once
-	error      chan error
-	timeout    time.Duration
+	mu       sync.Mutex
+	mensajes []mensajeConsulta
+	aviso    chan struct{} // de un lugar: hay mensajes nuevos
+}
+
+type mensajeConsulta struct {
+	esError bool
+	payload []byte
+}
+
+func nuevaConsultaPendiente() *consultaPendiente {
+	return &consultaPendiente{aviso: make(chan struct{}, 1)}
+}
+
+func (c *consultaPendiente) agregar(m mensajeConsulta) {
+	c.mu.Lock()
+	c.mensajes = append(c.mensajes, m)
+	c.mu.Unlock()
+	select {
+	case c.aviso <- struct{}{}:
+	default:
+	}
+}
+
+func (c *consultaPendiente) sacar() []mensajeConsulta {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	mensajes := c.mensajes
+	c.mensajes = nil
+	return mensajes
 }
 
 func generarIDDespachador() string {
@@ -116,27 +140,17 @@ func (cb *clienteBordeMQTT) manejarRespuesta(_ mqtt.Client, msg mqtt.Message) {
 	idConsulta := partesTopico[4]
 
 	cb.mu.Lock()
-	defer cb.mu.Unlock()
-
 	consulta, ok := cb.consultas[idConsulta]
+	cb.mu.Unlock()
 	if !ok {
 		return
 	}
 
 	switch {
 	case len(partesTopico) == 7 && partesTopico[5] == "parte":
-		payload := make([]byte, len(msg.Payload()))
-		copy(payload, msg.Payload())
-		consulta.partes = append(consulta.partes, json.RawMessage(payload))
-		consulta.finOnce.Do(func() { close(consulta.fin) })
+		consulta.agregar(mensajeConsulta{payload: bytes.Clone(msg.Payload())})
 	case len(partesTopico) == 6 && partesTopico[5] == "error":
-		var errResp tipos.RespuestaControlConsultaError
-		if err := json.Unmarshal(msg.Payload(), &errResp); err == nil {
-			select {
-			case consulta.error <- errorDeConsultaBorde(errResp):
-			default:
-			}
-		}
+		consulta.agregar(mensajeConsulta{payload: bytes.Clone(msg.Payload()), esError: true})
 	}
 }
 
@@ -150,251 +164,105 @@ func splitTopic(t string) []string {
 	return strings.Split(t, "/")
 }
 
-func timeoutDesdeContexto(ctx context.Context, defecto time.Duration) time.Duration {
-	if deadline, ok := ctx.Deadline(); ok {
-		restante := time.Until(deadline)
-		if restante <= 0 {
-			return time.Millisecond
-		}
-		return min(restante, defecto)
-	}
-	return defecto
-}
-
-// ejecutarConsulta es el motor común para todas las consultas
-func (cb *clienteBordeMQTT) ejecutarConsulta(ctx context.Context, nodoID string, tipoConsulta tipos.TipoConsulta, args tipos.ConsultaArgs) ([]json.RawMessage, error) {
+// ConsultarSeries implementa clienteBorde. Entrega los trozos en el orden en que
+// el nodo los mandó, sin repetidos ni huecos: si falta una parte, las que siguen
+// esperan y no se entregan. Avisa al nodo que abandone si no termina bien.
+func (cb *clienteBordeMQTT) ConsultarSeries(ctx context.Context, nodoID string, espera time.Duration, tipo tipos.TipoConsulta, args tipos.ConsultaArgs, recibir func([]tipos.TrozoSerie) error) (err error) {
 	idConsulta := uuid.New().String()
-	topicoSolicitud := tipos.ConstruirTopicoConsultaSolicitud(nodoID, idConsulta)
-	timeout := timeoutDesdeContexto(ctx, timeoutConsultaDefault)
-
-	solicitud := tipos.SolicitudControlConsulta{
-		Version:        1,
+	payload, err := json.Marshal(tipos.SolicitudControlConsulta{
 		IDConsulta:     idConsulta,
 		IDNodo:         nodoID,
 		IDDespachador:  cb.idDespachador,
-		TipoConsulta:   tipoConsulta,
-		TiempoEsperaMs: int(timeout / time.Millisecond),
+		TipoConsulta:   tipo,
+		TiempoEsperaMs: int(espera / time.Millisecond),
 		Argumentos:     args,
+	})
+	if err != nil {
+		return fmt.Errorf("error serializando solicitud: %w", err)
 	}
 
-	consulta := &consultaPendiente{
-		idConsulta: idConsulta,
-		partes:     make([]json.RawMessage, 0),
-		fin:        make(chan struct{}),
-		error:      make(chan error, 1),
-		timeout:    timeout,
-	}
-
+	consulta := nuevaConsultaPendiente()
 	cb.mu.Lock()
 	cb.consultas[idConsulta] = consulta
 	cb.mu.Unlock()
-
 	defer func() {
 		cb.mu.Lock()
 		delete(cb.consultas, idConsulta)
 		cb.mu.Unlock()
 	}()
 
-	payload, err := json.Marshal(solicitud)
-	if err != nil {
-		return nil, fmt.Errorf("error serializando solicitud: %w", err)
-	}
+	total := time.NewTimer(tipos.PlazoTotalConsulta(espera))
+	defer total.Stop()
+	silencio := time.NewTimer(espera)
+	defer silencio.Stop()
 
-	if token := cb.cliente.Publish(topicoSolicitud, 1, false, payload); token.Wait() && token.Error() != nil {
-		return nil, fmt.Errorf("error publicando solicitud: %w", token.Error())
-	}
-
-	timeoutCtx, cancel := context.WithTimeout(ctx, consulta.timeout)
-	defer cancel()
-
-	select {
-	case <-consulta.fin:
-		cb.mu.Lock()
-		partes := append([]json.RawMessage(nil), consulta.partes...)
-		cb.mu.Unlock()
-		if len(partes) == 0 {
-			return nil, fmt.Errorf("respuesta incompleta del borde %s: fin sin partes", nodoID)
+	respondioError := false
+	defer func() {
+		if err != nil && !respondioError {
+			cb.publicarCancelacion(nodoID, idConsulta)
 		}
-		return partes, nil
-	case err := <-consulta.error:
-		return nil, err
-	case <-timeoutCtx.Done():
-		cb.publicarCancelacion(nodoID, idConsulta)
-		if errors.Is(timeoutCtx.Err(), context.Canceled) {
-			return nil, fmt.Errorf("consulta cancelada hacia borde %s: %w", nodoID, context.Canceled)
-		}
-		return nil, fmt.Errorf("timeout esperando respuesta del borde %s", nodoID)
-	}
-}
+	}()
 
-// publicarCancelacion avisa al borde (best-effort) que abandone la consulta.
-func (cb *clienteBordeMQTT) publicarCancelacion(nodoID, idConsulta string) {
-	topico := tipos.ConstruirTopicoConsultaCancelar(nodoID, idConsulta)
-	token := cb.cliente.Publish(topico, 1, false, []byte{})
-	if token.Wait() && token.Error() != nil {
-		log.Printf("aviso: no se pudo publicar cancelación de consulta %s hacia %s: %v", idConsulta, nodoID, token.Error())
-	}
-}
-
-func deserializarResultadoParte[T any](raw json.RawMessage) (T, error) {
-	var zero T
-	var parte tipos.RespuestaControlConsultaParte
-	if err := json.Unmarshal(raw, &parte); err != nil {
-		return zero, fmt.Errorf("error deserializando envelope de parte: %w", err)
-	}
-	if len(parte.Resultado) == 0 {
-		return zero, fmt.Errorf("parte de consulta sin campo resultado")
-	}
-	var resultado T
-	if err := json.Unmarshal(parte.Resultado, &resultado); err != nil {
-		return zero, fmt.Errorf("error deserializando resultado: %w", err)
-	}
-	return resultado, nil
-}
-
-// ConsultarRango implementa clienteBorde
-func (cb *clienteBordeMQTT) ConsultarRango(ctx context.Context, nodoID string, direccion string, req tipos.SolicitudConsultaRango) (*tipos.RespuestaConsultaRango, error) {
-	partes, err := cb.ejecutarConsulta(ctx, nodoID, tipos.ConsultaRango, tipos.ConsultaArgs{
-		Serie:        req.Serie,
-		TiempoInicio: req.TiempoInicio,
-		TiempoFin:    req.TiempoFin,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	resultado, err := deserializarResultadoParte[tipos.ResultadoConsultaRango](partes[0])
-	if err != nil {
-		return nil, err
-	}
-	return &tipos.RespuestaConsultaRango{Resultado: resultado}, nil
-}
-
-// ConsultarUltimoPunto implementa clienteBorde
-func (cb *clienteBordeMQTT) ConsultarUltimoPunto(ctx context.Context, nodoID string, direccion string, req tipos.SolicitudConsultaPunto) (*tipos.RespuestaConsultaPunto, error) {
-	partes, err := cb.ejecutarConsulta(ctx, nodoID, tipos.ConsultaUltimo, tipos.ConsultaArgs{
-		Serie:           req.Serie,
-		TiempoInicioPtr: req.TiempoInicio,
-		TiempoFinPtr:    req.TiempoFin,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	resultado, err := deserializarResultadoParte[tipos.ResultadoConsultaPunto](partes[0])
-	if err != nil {
-		return nil, err
-	}
-	return &tipos.RespuestaConsultaPunto{Resultado: resultado}, nil
-}
-
-// ConsultarAgregacion implementa clienteBorde
-func (cb *clienteBordeMQTT) ConsultarAgregacion(ctx context.Context, nodoID string, direccion string, req tipos.SolicitudConsultaAgregacion) (*tipos.RespuestaConsultaAgregacion, error) {
-	partes, err := cb.ejecutarConsulta(ctx, nodoID, tipos.ConsultaAgregacion, tipos.ConsultaArgs{
-		Serie:        req.Serie,
-		TiempoInicio: req.TiempoInicio,
-		TiempoFin:    req.TiempoFin,
-		Agregaciones: req.Agregaciones,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	resultado, err := deserializarAgregacion(partes[0])
-	if err != nil {
-		return nil, err
-	}
-	return &tipos.RespuestaConsultaAgregacion{Resultado: resultado}, nil
-}
-
-// ConsultarAgregacionTemporal implementa clienteBorde
-func (cb *clienteBordeMQTT) ConsultarAgregacionTemporal(ctx context.Context, nodoID string, direccion string, req tipos.SolicitudConsultaAgregacionTemporal) (*tipos.RespuestaConsultaAgregacionTemporal, error) {
-	partes, err := cb.ejecutarConsulta(ctx, nodoID, tipos.ConsultaAgregacionTemporal, tipos.ConsultaArgs{
-		Serie:        req.Serie,
-		TiempoInicio: req.TiempoInicio,
-		TiempoFin:    req.TiempoFin,
-		Agregaciones: req.Agregaciones,
-		Intervalo:    req.Intervalo,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	resultado, err := deserializarAgregacionTemporal(partes[0])
-	if err != nil {
-		return nil, err
-	}
-	return &tipos.RespuestaConsultaAgregacionTemporal{Resultado: resultado}, nil
-}
-
-func deserializarAgregacion(raw json.RawMessage) (tipos.ResultadoAgregacion, error) {
-	var parte tipos.RespuestaControlConsultaParte
-	if err := json.Unmarshal(raw, &parte); err != nil {
-		return tipos.ResultadoAgregacion{}, fmt.Errorf("error deserializando envelope de parte: %w", err)
-	}
-	var aux struct {
-		Series             []string               `json:"Series"`
-		Agregaciones       []tipos.TipoAgregacion `json:"Agregaciones"`
-		Valores            [][]tipos.FloatNulo    `json:"Valores"`
-		NodosNoDisponibles []string               `json:"NodosNoDisponibles"`
-	}
-	if err := json.Unmarshal(parte.Resultado, &aux); err != nil {
-		return tipos.ResultadoAgregacion{}, fmt.Errorf("error deserializando resultado: %w", err)
-	}
-	out := tipos.ResultadoAgregacion{
-		Series:             aux.Series,
-		Agregaciones:       aux.Agregaciones,
-		NodosNoDisponibles: aux.NodosNoDisponibles,
-		Valores:            make([][]float64, len(aux.Valores)),
-	}
-	for i := range aux.Valores {
-		out.Valores[i] = make([]float64, len(aux.Valores[i]))
-		for j := range aux.Valores[i] {
-			out.Valores[i][j] = float64(aux.Valores[i][j])
-			if aux.Valores[i][j].EsNulo() {
-				out.Valores[i][j] = math.NaN()
+	envio := cb.cliente.Publish(tipos.ConstruirTopicoConsultaSolicitud(nodoID, idConsulta), 1, false, payload)
+	enviado := envio.Done()
+	siguiente := 0
+	adelantadas := make(map[int]tipos.RespuestaControlConsultaParte)
+	for {
+		select {
+		case <-enviado:
+			if envio.Error() != nil {
+				return fmt.Errorf("error publicando solicitud: %w", envio.Error())
 			}
+			enviado = nil
+			continue
+		case <-ctx.Done():
+			return fmt.Errorf("consulta cancelada hacia borde %s: %w", nodoID, context.Cause(ctx))
+		case <-total.C:
+			return fmt.Errorf("el borde %s no terminó de responder en %v", nodoID, tipos.PlazoTotalConsulta(espera))
+		case <-silencio.C:
+			return fmt.Errorf("timeout esperando respuesta del borde %s (partes recibidas: %d)", nodoID, siguiente)
+		case <-consulta.aviso:
 		}
-	}
-	return out, nil
-}
+		silencio.Reset(espera)
 
-func deserializarAgregacionTemporal(raw json.RawMessage) (tipos.ResultadoAgregacionTemporal, error) {
-	var parte tipos.RespuestaControlConsultaParte
-	if err := json.Unmarshal(raw, &parte); err != nil {
-		return tipos.ResultadoAgregacionTemporal{}, fmt.Errorf("error deserializando envelope de parte: %w", err)
-	}
-	var aux struct {
-		Series             []string               `json:"Series"`
-		Tiempos            []int64                `json:"Tiempos"`
-		Agregaciones       []tipos.TipoAgregacion `json:"Agregaciones"`
-		Valores            [][][]tipos.FloatNulo  `json:"Valores"`
-		NodosNoDisponibles []string               `json:"NodosNoDisponibles"`
-	}
-	if err := json.Unmarshal(parte.Resultado, &aux); err != nil {
-		return tipos.ResultadoAgregacionTemporal{}, fmt.Errorf("error deserializando resultado: %w", err)
-	}
-	out := tipos.ResultadoAgregacionTemporal{
-		Series:             aux.Series,
-		Tiempos:            aux.Tiempos,
-		Agregaciones:       aux.Agregaciones,
-		NodosNoDisponibles: aux.NodosNoDisponibles,
-		Valores:            make([][][]float64, len(aux.Valores)),
-	}
-	for i := range aux.Valores {
-		out.Valores[i] = make([][]float64, len(aux.Valores[i]))
-		for j := range aux.Valores[i] {
-			out.Valores[i][j] = make([]float64, len(aux.Valores[i][j]))
-			for k := range aux.Valores[i][j] {
-				if aux.Valores[i][j][k].EsNulo() {
-					out.Valores[i][j][k] = math.NaN()
-				} else {
-					out.Valores[i][j][k] = float64(aux.Valores[i][j][k])
+		for _, mensaje := range consulta.sacar() {
+			if mensaje.esError {
+				var r tipos.RespuestaControlConsultaError
+				if err := json.Unmarshal(mensaje.payload, &r); err != nil {
+					return fmt.Errorf("error ilegible del borde %s: %w", nodoID, err)
+				}
+				respondioError = true
+				return fmt.Errorf("error del borde %s: %s: %s", nodoID, r.Codigo, r.Mensaje)
+			}
+			var parte tipos.RespuestaControlConsultaParte
+			if err := json.Unmarshal(mensaje.payload, &parte); err != nil {
+				return fmt.Errorf("parte ilegible del borde %s: %w", nodoID, err)
+			}
+			if parte.IndiceParte >= siguiente { // Las anteriores son repetidas
+				adelantadas[parte.IndiceParte] = parte
+			}
+			for {
+				parte, ok := adelantadas[siguiente]
+				if !ok {
+					break
+				}
+				delete(adelantadas, siguiente)
+				siguiente++
+				if err := recibir(parte.Series); err != nil {
+					return err
+				}
+				if parte.EsUltimaParte {
+					return nil
 				}
 			}
 		}
 	}
-	return out, nil
+}
+
+// publicarCancelacion avisa al borde (best-effort) que abandone la consulta. No
+// espera el acuse: sin conexión con el broker tardaría hasta reconectar.
+func (cb *clienteBordeMQTT) publicarCancelacion(nodoID, idConsulta string) {
+	cb.cliente.Publish(tipos.ConstruirTopicoConsultaCancelar(nodoID, idConsulta), 1, false, []byte{})
 }
 
 // ============================================================================
@@ -404,31 +272,6 @@ func deserializarAgregacionTemporal(raw json.RawMessage) (tipos.ResultadoAgregac
 // errSinRespuestaComando indica que el nodo no respondió el comando a tiempo:
 // no se sabe si lo aplicó.
 var errSinRespuestaComando = errors.New("el nodo no respondió a tiempo")
-
-// errBordeSinDatos y errBordeSerieNoEncontrada son respuestas normales del
-// nodo, no fallas: no lo marcan como no disponible (38).
-var (
-	errBordeSinDatos          = errors.New("sin datos en el nodo")
-	errBordeSerieNoEncontrada = errors.New("serie no encontrada en el nodo")
-)
-
-// errorDeConsultaBorde convierte el error que publica el nodo. Un nodo con
-// una versión anterior manda consulta_error, que se trata como falla.
-func errorDeConsultaBorde(r tipos.RespuestaControlConsultaError) error {
-	switch r.Codigo {
-	case tipos.CodigoConsultaSinDatos:
-		return fmt.Errorf("%w: %s", errBordeSinDatos, r.Mensaje)
-	case tipos.CodigoConsultaSerieNoEncontrada:
-		return fmt.Errorf("%w: %s", errBordeSerieNoEncontrada, r.Mensaje)
-	}
-	return fmt.Errorf("%s: %s", r.Codigo, r.Mensaje)
-}
-
-// esRespuestaNormalDelBorde indica si el error del borde es «sin datos» o
-// «serie no encontrada», que no indican que el nodo esté caído.
-func esRespuestaNormalDelBorde(err error) bool {
-	return errors.Is(err, errBordeSinDatos) || errors.Is(err, errBordeSerieNoEncontrada)
-}
 
 func (cb *clienteBordeMQTT) recibirRespuestaComando(idComando string, payload []byte) {
 	var respuesta tipos.RespuestaControlComando
@@ -455,7 +298,6 @@ func (cb *clienteBordeMQTT) EjecutarComando(ctx context.Context, solicitud tipos
 	if solicitud.IDComando == "" {
 		solicitud.IDComando = uuid.New().String()
 	}
-	solicitud.Version = 1
 	solicitud.IDDespachador = cb.idDespachador
 
 	canal := make(chan tipos.RespuestaControlComando, 1)

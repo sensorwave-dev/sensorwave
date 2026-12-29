@@ -25,7 +25,7 @@ func TestSensorWaveQL_ParcialYDemasiadoGrande(t *testing.T) {
 		require.NoError(t, err, texto)
 		require.Len(t, res, 1)
 		avisos := strings.Join(res[0].Advertencias, "\n")
-		assert.Contains(t, avisos, "no se pudieron leer todos los datos de S3 de inv/s2/temp", texto)
+		assert.Contains(t, avisos, "resultado parcial: pueden faltar datos de inv/s2/temp", texto)
 		assert.NotContains(t, avisos, "inv/s1", texto)
 	}
 

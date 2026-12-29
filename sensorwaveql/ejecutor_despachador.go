@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -158,13 +159,40 @@ func (e *EjecutorDespachador) seleccionar(ctx context.Context, s *Seleccionar, n
 			res, incompletas = tablaAgregacion(r, s.Nombres), r.SeriesIncompletas
 		}
 	}
-	if len(res.NodosNoDisponibles) > 0 {
-		res.Advertencias = append(res.Advertencias, fmt.Sprintf("resultado parcial: no respondieron %v", res.NodosNoDisponibles))
-	}
-	if len(incompletas) > 0 {
-		res.Advertencias = append(res.Advertencias, fmt.Sprintf("resultado parcial: no se pudieron leer todos los datos de S3 de %s", strings.Join(incompletas, ", ")))
+	if aviso := avisoParcial(incompletas, res.NodosNoDisponibles); aviso != "" {
+		res.Advertencias = append(res.Advertencias, aviso)
 	}
 	return res, nil
+}
+
+// avisoParcial dice a qué series les pueden faltar datos y, si fue por un nodo,
+// cuál. Nombra pocas: la lista completa está en el resultado de la consulta.
+func avisoParcial(incompletas, nodos []string) string {
+	if len(incompletas) == 0 {
+		return ""
+	}
+	const maximo = 5
+	aviso := "resultado parcial: pueden faltar datos de " + enumerar(incompletas, maximo)
+	switch {
+	case len(nodos) == 1:
+		aviso += fmt.Sprintf(" (%s no respondió o se cortó)", nodos[0])
+	case len(nodos) > 1:
+		aviso += fmt.Sprintf(" (%s no respondieron o se cortaron)", enumerar(nodos, maximo))
+	}
+	return aviso
+}
+
+// enumerar une los nombres: "a, b y c", o "a, b y 4 más" si superan el máximo.
+func enumerar(nombres []string, maximo int) string {
+	partes := nombres
+	if len(nombres) > maximo {
+		partes = append(slices.Clone(nombres[:maximo]), fmt.Sprintf("%d más", len(nombres)-maximo))
+	}
+	ultimo := len(partes) - 1
+	if ultimo == 0 {
+		return partes[0]
+	}
+	return strings.Join(partes[:ultimo], ", ") + " y " + partes[ultimo]
 }
 
 // nombresSeries agrega el nodo a los paths que están en más de un nodo. Lo mira

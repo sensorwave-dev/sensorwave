@@ -115,13 +115,18 @@ type entorno struct {
 	desp   *despachador.GestorDespachador
 }
 
-func iniciarBroker(t *testing.T) string {
+func iniciarBroker(t *testing.T) string { return iniciarBrokerCon(t, 0) }
+
+// iniciarBrokerCon limita el tamaño de los mensajes; 0 es sin límite.
+func iniciarBrokerCon(t *testing.T, maxBytes uint32) string {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	direccion := l.Addr().String()
 	l.Close()
-	srv := mochi.New(&mochi.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	capacidades := mochi.NewDefaultServerCapabilities()
+	capacidades.MaximumPacketSize = maxBytes
+	srv := mochi.New(&mochi.Options{Capabilities: capacidades, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	require.NoError(t, srv.AddHook(new(auth.AllowHook), nil))
 	tcp := listeners.NewTCP(listeners.Config{ID: "tcp", Address: direccion})
 	require.NoError(t, srv.AddListener(&listenerPrueba{TCP: tcp, srv: srv}))

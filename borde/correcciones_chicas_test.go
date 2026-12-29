@@ -46,7 +46,6 @@ func TestErrores_SinDatosYNoEncontrada(t *testing.T) {
 
 	_, err := g.ConsultarUltimoPunto("inv/vacia", nil, nil)
 	require.ErrorIs(t, err, errSinDatos)
-	assert.Equal(t, tipos.CodigoConsultaSinDatos, codigoErrorConsulta(err))
 	assert.Equal(t, http.StatusNotFound, EstadoHTTPError(err))
 	assert.Contains(t, err.Error(), "no hay mediciones", "el mensaje no cambia")
 
@@ -56,11 +55,9 @@ func TestErrores_SinDatosYNoEncontrada(t *testing.T) {
 	for _, path := range []string{"no/existe", "nada/+"} {
 		_, err = g.ConsultarRango(path, time.Now().Add(-time.Hour), time.Now())
 		require.ErrorIs(t, err, errSerieNoEncontrada, path)
-		assert.Equal(t, tipos.CodigoConsultaSerieNoEncontrada, codigoErrorConsulta(err), path)
 		assert.Equal(t, http.StatusNotFound, EstadoHTTPError(err), path)
 	}
 
-	assert.Equal(t, "consulta_error", codigoErrorConsulta(errors.New("disco roto")))
 }
 
 // 45: repetir un tiempo reemplaza el punto y no lo cuenta dos veces.

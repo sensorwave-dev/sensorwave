@@ -6,11 +6,11 @@ package borde
 import (
 	"fmt"
 	"log"
-	"math"
 	"sort"
 	"time"
 
 	"github.com/sensorwave-dev/sensorwave/almacen"
+	"github.com/sensorwave-dev/sensorwave/internal/agregacion"
 	"github.com/sensorwave-dev/sensorwave/tipos"
 )
 
@@ -397,62 +397,46 @@ func (me *GestorBorde) ConsultarAgregacion(
 		return tipos.ResultadoAgregacion{}, fmt.Errorf("debe especificar al menos una agregación")
 	}
 
-	// Usar ConsultarRango para obtener datos en formato tabular (una sola lectura)
-	resultado, err := me.ConsultarRango(path, tiempoInicio, tiempoFin)
+	paths, puntos, err := me.puntosPorSerie(path, tiempoInicio, tiempoFin)
 	if err != nil {
 		return tipos.ResultadoAgregacion{}, err
 	}
 
-	if len(resultado.Series) == 0 || len(resultado.Tiempos) == 0 {
-		return tipos.ResultadoAgregacion{}, sinDatos("no hay datos en el rango especificado para: %s", path)
-	}
-
-	// Extraer valores por columna (serie) una sola vez
-	// cantidades cuenta los puntos de cualquier tipo: count no necesita convertirlos.
-	valoresPorSerie := make([][]float64, len(resultado.Series))
-	cantidades := make([]int, len(resultado.Series))
-	for colIdx := range resultado.Series {
-		var valoresColumna []float64
-		for filaIdx := range resultado.Tiempos {
-			if v := resultado.Valores[filaIdx][colIdx]; v != nil {
-				cantidades[colIdx]++
-				valorFloat, err := convertirAFloat64(v)
-				if err == nil {
-					valoresColumna = append(valoresColumna, valorFloat)
-				}
-			}
-		}
-		valoresPorSerie[colIdx] = valoresColumna
-	}
-
-	// Calcular todas las agregaciones sobre los valores extraídos
 	// Estructura: [agregacion][serie]
-	valoresResultado := make([][]float64, len(agregaciones))
-	for aggIdx, agregacion := range agregaciones {
-		valoresResultado[aggIdx] = make([]float64, len(resultado.Series))
-		for colIdx, valoresColumna := range valoresPorSerie {
-			if agregacion == tipos.AgregacionConteo && cantidades[colIdx] > 0 {
-				valoresResultado[aggIdx][colIdx] = float64(cantidades[colIdx])
-				continue
-			}
-			if len(valoresColumna) == 0 {
-				valoresResultado[aggIdx][colIdx] = math.NaN()
-				continue
-			}
-			valor, err := CalcularAgregacionSimple(valoresColumna, agregacion)
-			if err != nil {
-				valoresResultado[aggIdx][colIdx] = math.NaN()
-			} else {
-				valoresResultado[aggIdx][colIdx] = valor
-			}
+	valores := make([][]float64, len(agregaciones))
+	for i := range valores {
+		valores[i] = make([]float64, len(paths))
+	}
+	for s := range paths {
+		for i, valor := range agregacion.Mediciones(puntos[s], agregaciones) {
+			valores[i][s] = valor
 		}
 	}
+	return tipos.ResultadoAgregacion{Series: paths, Agregaciones: agregaciones, Valores: valores}, nil
+}
 
-	return tipos.ResultadoAgregacion{
-		Series:       resultado.Series, // Ya ordenadas alfabéticamente por ConsultarRango
-		Agregaciones: agregaciones,
-		Valores:      valoresResultado,
-	}, nil
+// puntosPorSerie lee las series de un path o patrón que tienen puntos en el
+// rango, ordenadas por path. Si ninguna tiene, el error es errSinDatos.
+func (me *GestorBorde) puntosPorSerie(path string, tiempoInicio, tiempoFin time.Time) ([]string, [][]tipos.Medicion, error) {
+	series, err := me.resolverSeries(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	sort.Slice(series, func(i, j int) bool { return series[i].Path < series[j].Path })
+	var paths []string
+	var puntos [][]tipos.Medicion
+	for _, serie := range series {
+		mediciones, err := me.consultarRangoSerie(serie, tiempoInicio, tiempoFin)
+		if err != nil || len(mediciones) == 0 {
+			continue // Ignorar series con error o sin datos
+		}
+		paths = append(paths, serie.Path)
+		puntos = append(puntos, mediciones)
+	}
+	if len(paths) == 0 {
+		return nil, nil, sinDatos("no hay datos en el rango especificado para: %s", path)
+	}
+	return paths, puntos, nil
 }
 
 // ConsultarAgregacionTemporal calcula agregaciones agrupadas por intervalos de tiempo (downsampling).
@@ -487,112 +471,34 @@ func (me *GestorBorde) ConsultarAgregacionTemporal(
 		return tipos.ResultadoAgregacionTemporal{}, errorValidacion{err.Error()}
 	}
 
-	// Usar ConsultarRango para obtener datos en formato tabular
-	resultado, err := me.ConsultarRango(path, tiempoInicio, tiempoFin)
+	paths, puntos, err := me.puntosPorSerie(path, tiempoInicio, tiempoFin)
 	if err != nil {
 		return tipos.ResultadoAgregacionTemporal{}, err
 	}
 
-	// Si no hay datos, retornar error
-	if len(resultado.Series) == 0 || len(resultado.Tiempos) == 0 {
-		return tipos.ResultadoAgregacionTemporal{}, sinDatos("no hay datos en el rango especificado para: %s", path)
-	}
-
-	// Generar buckets temporales
+	// Estructura: [agregacion][intervalo][serie]; NaN si no hay datos
 	intervalos := tipos.GenerarIntervalos(tiempoInicio.UnixNano(), tiempoFin.UnixNano(), intervalo.Nanoseconds())
-	numIntervalos := len(intervalos)
-	numSeries := len(resultado.Series)
-
-	// Inicializar acumuladores para cada [bucket][serie]
-	// Usamos slices para acumular valores antes de calcular la agregación
-	// cantidades cuenta los puntos de cualquier tipo: count no necesita convertirlos.
-	acumuladores := make([][][]float64, numIntervalos)
-	cantidades := make([][]int, numIntervalos)
-	for b := 0; b < numIntervalos; b++ {
-		acumuladores[b] = make([][]float64, numSeries)
-		cantidades[b] = make([]int, numSeries)
-		for s := 0; s < numSeries; s++ {
-			acumuladores[b][s] = make([]float64, 0)
-		}
-	}
-
-	// Distribuir valores en acumuladores
-	intervaloNano := intervalo.Nanoseconds()
-	tiempoInicioNano := tiempoInicio.UnixNano()
-
-	for filaIdx, tiempo := range resultado.Tiempos {
-		bucketIdx := calcularIndiceIntervalo(tiempo, tiempoInicioNano, intervaloNano, numIntervalos)
-		if bucketIdx < 0 || bucketIdx >= numIntervalos {
-			continue
-		}
-
-		for colIdx := 0; colIdx < numSeries; colIdx++ {
-			valor := resultado.Valores[filaIdx][colIdx]
-			if valor == nil {
-				continue
-			}
-
-			cantidades[bucketIdx][colIdx]++
-			valorFloat, err := convertirAFloat64(valor)
-			if err != nil {
-				continue
-			}
-			acumuladores[bucketIdx][colIdx] = append(acumuladores[bucketIdx][colIdx], valorFloat)
-		}
-	}
-
-	// Calcular todas las agregaciones y construir matriz de resultados
-	// Estructura: [agregacion][bucket][serie]
-	valores := make([][][]float64, len(agregaciones))
-	for aggIdx, agregacion := range agregaciones {
-		valores[aggIdx] = make([][]float64, numIntervalos)
-		for b := 0; b < numIntervalos; b++ {
-			valores[aggIdx][b] = make([]float64, numSeries)
-			for s := 0; s < numSeries; s++ {
-				if agregacion == tipos.AgregacionConteo && cantidades[b][s] > 0 {
-					valores[aggIdx][b][s] = float64(cantidades[b][s])
-				} else if len(acumuladores[b][s]) == 0 {
-					valores[aggIdx][b][s] = math.NaN()
-				} else {
-					valorAgregado, err := CalcularAgregacionSimple(acumuladores[b][s], agregacion)
-					if err != nil {
-						valores[aggIdx][b][s] = math.NaN()
-					} else {
-						valores[aggIdx][b][s] = valorAgregado
-					}
-				}
+	valores := agregacion.MatrizTemporal(len(agregaciones), len(intervalos), len(paths))
+	for s := range paths {
+		indices, columnas := agregacion.PorIntervalo(puntos[s], agregaciones, intervalos, intervalo.Nanoseconds())
+		for a, columna := range columnas {
+			for i, indice := range indices {
+				valores[a][indice][s] = columna[i]
 			}
 		}
 	}
-
 	return tipos.ResultadoAgregacionTemporal{
-		Series:       resultado.Series, // Ya ordenadas alfabéticamente por ConsultarRango
+		Series:       paths,
 		Tiempos:      intervalos,
 		Agregaciones: agregaciones,
 		Valores:      valores,
 	}, nil
 }
 
-// calcularIndiceIntervalo calcula el índice del bucket para un timestamp dado
-func calcularIndiceIntervalo(tiempo, tiempoInicio, intervalo int64, numIntervalos int) int {
-	if tiempo < tiempoInicio {
-		return -1
-	}
-	idx := int((tiempo - tiempoInicio) / intervalo)
-	if idx >= numIntervalos {
-		return numIntervalos - 1 // Último bucket captura valores hasta tiempoFin
-	}
-	return idx
-}
-
 // convertirAFloat64 convierte un valor interface{} a float64 para agregaciones numéricas
 func convertirAFloat64(valor interface{}) (float64, error) {
-	switch v := valor.(type) {
-	case float64:
-		return v, nil
-	case int64:
-		return float64(v), nil
-	default:
-		return 0, fmt.Errorf("tipo %T no se puede convertir a float64", valor)
+	if numero, ok := agregacion.AFloat64(valor); ok {
+		return numero, nil
 	}
+	return 0, fmt.Errorf("tipo %T no se puede convertir a float64", valor)
 }

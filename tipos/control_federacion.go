@@ -1,8 +1,8 @@
 package tipos
 
 import (
-	"encoding/json"
 	"fmt"
+	"time"
 )
 
 const (
@@ -31,18 +31,18 @@ const (
 
 // SolicitudControlConsulta representa una solicitud de consulta federada
 type SolicitudControlConsulta struct {
-	Version        int          `json:"version"`
 	IDConsulta     string       `json:"id_consulta"`
 	IDNodo         string       `json:"id_nodo"`
 	IDDespachador  string       `json:"id_despachador"` // réplica que debe recibir la respuesta
 	TipoConsulta   TipoConsulta `json:"tipo_consulta"`
-	TiempoEsperaMs int          `json:"tiempo_espera_ms"`
+	TiempoEsperaMs int          `json:"tiempo_espera_ms"` // máximo que la réplica espera sin recibir una parte
 	Argumentos     ConsultaArgs `json:"argumentos"`
 }
 
-// ConsultaArgs contiene los argumentos específicos de cada tipo de consulta
+// ConsultaArgs contiene los argumentos de una consulta. Series son los paths
+// exactos que se le piden al nodo: el patrón lo resuelve el despachador.
 type ConsultaArgs struct {
-	Serie        string           `json:"serie,omitempty"`
+	Series       []string         `json:"series"`
 	TiempoInicio int64            `json:"tiempo_inicio,omitempty"`
 	TiempoFin    int64            `json:"tiempo_fin,omitempty"`
 	Agregaciones []TipoAgregacion `json:"agregaciones,omitempty"`
@@ -52,30 +52,40 @@ type ConsultaArgs struct {
 	TiempoFinPtr    *int64 `json:"tiempo_fin_ptr,omitempty"`
 }
 
+// PlazoTotalConsulta es lo máximo que dura una consulta a un nodo aunque siga
+// mandando partes. espera es lo máximo sin recibir ninguna.
+func PlazoTotalConsulta(espera time.Duration) time.Duration {
+	return max(30*time.Second, espera)
+}
+
 // ============================================================================
 // RESPUESTAS DE CONSULTA
 // ============================================================================
 
-// RespuestaControlConsultaParte representa una parte del resultado
+// RespuestaControlConsultaParte es una parte de la respuesta de un nodo. Las
+// partes van numeradas desde 0. Una parte sin series es una señal de vida: el
+// nodo sigue trabajando.
 type RespuestaControlConsultaParte struct {
-	Version       int             `json:"version"`
-	IDConsulta    string          `json:"id_consulta"`
-	IDNodo        string          `json:"id_nodo"`
-	IndiceParte   int             `json:"indice_parte"`
-	EsUltimaParte bool            `json:"es_ultima_parte"`
-	Resultado     json.RawMessage `json:"resultado"`
+	IDConsulta    string       `json:"id_consulta"`
+	IDNodo        string       `json:"id_nodo"`
+	IndiceParte   int          `json:"indice_parte"`
+	EsUltimaParte bool         `json:"es_ultima_parte"`
+	Series        []TrozoSerie `json:"series,omitempty"`
 }
 
-// Códigos de RespuestaControlConsultaError que no indican una falla del
-// nodo: el despachador no lo marca como no disponible por ellos.
-const (
-	CodigoConsultaSinDatos          = "sin_datos"
-	CodigoConsultaSerieNoEncontrada = "serie_no_encontrada"
-)
+// TrozoSerie son filas de una serie, que puede ocupar varias partes. Rango y
+// último tienen una columna; las agregaciones, una por función pedida. En la
+// agregación temporal, Tiempos es el inicio de cada intervalo con datos.
+type TrozoSerie struct {
+	Serie    string  `json:"serie"`
+	Tiempos  []int64 `json:"tiempos,omitempty"`
+	Valores  [][]any `json:"valores,omitempty"`  // [columna][fila]; nil = sin valor (también NaN e infinito)
+	Completa bool    `json:"completa,omitempty"` // Es el último trozo de la serie
+	Error    string  `json:"error,omitempty"`    // El nodo no pudo leerla
+}
 
 // RespuestaControlConsultaError indica que la consulta falló
 type RespuestaControlConsultaError struct {
-	Version    int    `json:"version"`
 	IDConsulta string `json:"id_consulta"`
 	IDNodo     string `json:"id_nodo"`
 	Codigo     string `json:"codigo"`
@@ -143,7 +153,6 @@ const (
 
 // SolicitudControlComando es un comando de administración para un nodo.
 type SolicitudControlComando struct {
-	Version       int               `json:"version"`
 	IDComando     string            `json:"id_comando"`
 	IDNodo        string            `json:"id_nodo"`
 	IDDespachador string            `json:"id_despachador"` // réplica que recibe la respuesta
@@ -175,7 +184,6 @@ type ArgumentosComando struct {
 // mismo que respondería el nodo por su propia API. Si el comando se aplicó,
 // Catalogo trae el catálogo del nodo después del cambio.
 type RespuestaControlComando struct {
-	Version      int      `json:"version"`
 	IDComando    string   `json:"id_comando"`
 	IDNodo       string   `json:"id_nodo"`
 	Exito        bool     `json:"exito"`

@@ -26,25 +26,12 @@ type bordePorNodo struct {
 	pedidos sync.Map // Nodos a los que se les pidió algo
 }
 
-func (b *bordePorNodo) ConsultarRango(_ context.Context, nodo, _ string, req tipos.SolicitudConsultaRango) (*tipos.RespuestaConsultaRango, error) {
+func (b *bordePorNodo) ConsultarSeries(_ context.Context, nodo string, _ time.Duration, tipo tipos.TipoConsulta, args tipos.ConsultaArgs, recibir func([]tipos.TrozoSerie) error) error {
 	b.pedidos.Store(nodo, true)
 	if err := b.errores[nodo]; err != nil {
-		return nil, err
+		return err
 	}
-	return crearRespuestaRangoTabular(req.Serie, b.puntos[nodo][req.Serie]), nil
-}
-
-func (b *bordePorNodo) ConsultarUltimoPunto(_ context.Context, nodo, _ string, req tipos.SolicitudConsultaPunto) (*tipos.RespuestaConsultaPunto, error) {
-	b.pedidos.Store(nodo, true)
-	if err := b.errores[nodo]; err != nil {
-		return nil, err
-	}
-	puntos := b.puntos[nodo][req.Serie]
-	if len(puntos) == 0 {
-		return nil, errSinDatosPrueba
-	}
-	ultimo := puntos[len(puntos)-1]
-	return crearRespuestaPuntoColumnar(req.Serie, ultimo.Tiempo, ultimo.Valor), nil
+	return recibir(responderComoNodo(tipo, args, func(path string) []tipos.Medicion { return b.puntos[nodo][path] }))
 }
 
 func serieHumedad(id int, path string) tipos.Serie {
@@ -142,7 +129,7 @@ func TestRepetidos_UnNodoCaidoNoAfectaAlOtro(t *testing.T) {
 	assert.Equal(t, []string{"norte", "sur"}, r.Nodos, "de sur queda lo que hay en S3")
 	assert.Equal(t, [][]any{{int64(30), int64(80)}, {int64(32), nil}}, r.Valores)
 	assert.Equal(t, []string{"sur"}, r.NodosNoDisponibles)
-	assert.Empty(t, r.SeriesIncompletas)
+	assert.Equal(t, []string{pathRepetido + " [sur]"}, r.SeriesIncompletas, "le pueden faltar los puntos del nodo")
 
 	// Además no se puede leer su bloque: el aviso dice de qué nodo es.
 	almacen.fallaGet[tipos.GenerarClaveS3Datos("sur", 1, 100, 100, 1)] = assert.AnError

@@ -14,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/sensorwave-dev/sensorwave/compresor"
+	"github.com/sensorwave-dev/sensorwave/internal/agregacion"
 	"github.com/sensorwave-dev/sensorwave/tipos"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -23,48 +24,86 @@ import (
 // MOCK DE CLIENTE BORDE PARA TESTS
 // ============================================================================
 
-// mockClienteBorde implementa clienteBorde para testing
+// mockClienteBorde implementa clienteBorde para testing. Responde siempre lo
+// mismo; sin nada configurado, contesta que ninguna serie tiene datos.
 type mockClienteBorde struct {
-	respuestaRango              *tipos.RespuestaConsultaRango
-	respuestaPunto              *tipos.RespuestaConsultaPunto
-	respuestaAgregacion         *tipos.RespuestaConsultaAgregacion
-	respuestaAgregacionTemporal *tipos.RespuestaConsultaAgregacionTemporal
-	err                         error
+	respuestaRango *respuestaRangoPrueba
+	respuestaPunto *respuestaPuntoPrueba
+	err            error
 }
 
-func (m *mockClienteBorde) ConsultarRango(ctx context.Context, cliente string, direccion string, req tipos.SolicitudConsultaRango) (*tipos.RespuestaConsultaRango, error) {
+type respuestaRangoPrueba struct{ Resultado tipos.ResultadoConsultaRango }
+
+type respuestaPuntoPrueba struct{ Resultado tipos.ResultadoConsultaPunto }
+
+func (m *mockClienteBorde) ConsultarSeries(_ context.Context, _ string, _ time.Duration, tipo tipos.TipoConsulta, args tipos.ConsultaArgs, recibir func([]tipos.TrozoSerie) error) error {
 	if m.err != nil {
-		return nil, m.err
+		return m.err
 	}
-	return m.respuestaRango, nil
+	return recibir(responderComoNodo(tipo, args, func(path string) (puntos []tipos.Medicion) {
+		if tipo == tipos.ConsultaUltimo {
+			if m.respuestaPunto != nil {
+				r := m.respuestaPunto.Resultado
+				for i, serie := range r.Series {
+					if serie == path {
+						puntos = append(puntos, tipos.Medicion{Tiempo: r.Tiempos[i], Valor: r.Valores[i]})
+					}
+				}
+			}
+			return puntos
+		}
+		if m.respuestaRango != nil {
+			r := m.respuestaRango.Resultado
+			for c, serie := range r.Series {
+				for i, tiempo := range r.Tiempos {
+					if serie == path && r.Valores[i][c] != nil {
+						puntos = append(puntos, tipos.Medicion{Tiempo: tiempo, Valor: r.Valores[i][c]})
+					}
+				}
+			}
+		}
+		return puntos
+	}))
 }
 
-func (m *mockClienteBorde) ConsultarUltimoPunto(ctx context.Context, cliente string, direccion string, req tipos.SolicitudConsultaPunto) (*tipos.RespuestaConsultaPunto, error) {
-	if m.err != nil {
-		return nil, m.err
+// responderComoNodo arma la respuesta de un nodo que tiene los puntos dados.
+func responderComoNodo(tipo tipos.TipoConsulta, args tipos.ConsultaArgs, puntosDe func(path string) []tipos.Medicion) []tipos.TrozoSerie {
+	var trozos []tipos.TrozoSerie
+	for _, path := range args.Series {
+		puntos := puntosDe(path)
+		trozo := tipos.TrozoSerie{Serie: path, Completa: true}
+		if len(args.Agregaciones) > 0 {
+			r := agregarMediciones(puntos, tipo, args)
+			trozo.Tiempos = r.tiempos
+			for _, columna := range r.columnas {
+				celdas := make([]any, len(columna))
+				for i, v := range columna {
+					if celdas[i] = v; math.IsNaN(v) {
+						celdas[i] = nil // Como en JSON
+					}
+				}
+				trozo.Valores = append(trozo.Valores, celdas)
+			}
+		} else if len(puntos) > 0 {
+			if tipo == tipos.ConsultaUltimo {
+				puntos = puntos[len(puntos)-1:]
+			}
+			trozo.Valores = [][]any{nil}
+			for _, m := range puntos {
+				trozo.Tiempos = append(trozo.Tiempos, m.Tiempo)
+				trozo.Valores[0] = append(trozo.Valores[0], m.Valor)
+			}
+		}
+		trozos = append(trozos, trozo)
 	}
-	return m.respuestaPunto, nil
-}
-
-func (m *mockClienteBorde) ConsultarAgregacion(ctx context.Context, cliente string, direccion string, req tipos.SolicitudConsultaAgregacion) (*tipos.RespuestaConsultaAgregacion, error) {
-	if m.err != nil {
-		return nil, m.err
-	}
-	return m.respuestaAgregacion, nil
-}
-
-func (m *mockClienteBorde) ConsultarAgregacionTemporal(ctx context.Context, cliente string, direccion string, req tipos.SolicitudConsultaAgregacionTemporal) (*tipos.RespuestaConsultaAgregacionTemporal, error) {
-	if m.err != nil {
-		return nil, m.err
-	}
-	return m.respuestaAgregacionTemporal, nil
+	return trozos
 }
 
 // crearRespuestaRangoTabular es un helper para crear respuestas en formato tabular
 // a partir de una lista de mediciones y el path de la serie
-func crearRespuestaRangoTabular(seriePath string, mediciones []tipos.Medicion) *tipos.RespuestaConsultaRango {
+func crearRespuestaRangoTabular(seriePath string, mediciones []tipos.Medicion) *respuestaRangoPrueba {
 	if len(mediciones) == 0 {
-		return &tipos.RespuestaConsultaRango{
+		return &respuestaRangoPrueba{
 			Resultado: tipos.ResultadoConsultaRango{},
 		}
 	}
@@ -76,7 +115,7 @@ func crearRespuestaRangoTabular(seriePath string, mediciones []tipos.Medicion) *
 		valores[i] = []interface{}{m.Valor}
 	}
 
-	return &tipos.RespuestaConsultaRango{
+	return &respuestaRangoPrueba{
 		Resultado: tipos.ResultadoConsultaRango{
 			Series:  []string{seriePath},
 			Tiempos: tiempos,
@@ -86,20 +125,13 @@ func crearRespuestaRangoTabular(seriePath string, mediciones []tipos.Medicion) *
 }
 
 // crearRespuestaPuntoColumnar es un helper para crear respuestas de punto en formato columnar
-func crearRespuestaPuntoColumnar(seriePath string, tiempo int64, valor interface{}) *tipos.RespuestaConsultaPunto {
-	return &tipos.RespuestaConsultaPunto{
+func crearRespuestaPuntoColumnar(seriePath string, tiempo int64, valor interface{}) *respuestaPuntoPrueba {
+	return &respuestaPuntoPrueba{
 		Resultado: tipos.ResultadoConsultaPunto{
 			Series:  []string{seriePath},
 			Tiempos: []int64{tiempo},
 			Valores: []interface{}{valor},
 		},
-	}
-}
-
-// crearRespuestaPuntoVacia crea una respuesta de punto vacía (sin datos)
-func crearRespuestaPuntoVacia() *tipos.RespuestaConsultaPunto {
-	return &tipos.RespuestaConsultaPunto{
-		Resultado: tipos.ResultadoConsultaPunto{},
 	}
 }
 
@@ -274,29 +306,13 @@ func TestCombinarResultadosTabulares_ConSolapamientoTiempos(t *testing.T) {
 	t.Log("combinarResultadosTabulares maneja timestamps solapados correctamente")
 }
 
-// TestCombinarResultadosTabular_S3YBorde verifica combinación de S3 con datos tabulares del borde
-func TestCombinarResultadosTabular_S3YBorde(t *testing.T) {
-	m := &GestorDespachador{}
-
-	datosS3 := []tipos.Medicion{
-		{Tiempo: 1000, Valor: 10.0},
-		{Tiempo: 2000, Valor: 20.0},
-	}
-
-	datosBorde := tipos.ResultadoConsultaRango{
-		Series:  []string{"/sensores/temp"},
-		Tiempos: []int64{2000, 3000},
-		Valores: [][]interface{}{{25.0}, {30.0}},
-	}
-
-	resultado := m.combinarResultadosTabular(datosS3, datosBorde, "/sensores/temp")
-
-	assert.Equal(t, []string{"/sensores/temp"}, resultado.Series)
-	assert.Equal(t, []int64{1000, 2000, 3000}, resultado.Tiempos)
-	// Verificar que el borde tiene prioridad en timestamp 2000
-	// Fila 1 (tiempo 2000) debe tener valor 25.0 del borde, no 20.0 de S3
-	assert.Equal(t, 25.0, resultado.Valores[1][0])
-	t.Log("combinarResultadosTabular prioriza datos del borde sobre S3")
+// TestCombinarMediciones_S3YBorde: ordena, y en un tiempo repetido vale el nodo.
+func TestCombinarMediciones_S3YBorde(t *testing.T) {
+	combinadas := combinarMediciones(
+		[]tipos.Medicion{{Tiempo: 2000, Valor: 20.0}, {Tiempo: 1000, Valor: 10.0}},
+		[]tipos.Medicion{{Tiempo: 2000, Valor: 25.0}, {Tiempo: 3000, Valor: 30.0}},
+	)
+	assert.Equal(t, []tipos.Medicion{{Tiempo: 1000, Valor: 10.0}, {Tiempo: 2000, Valor: 25.0}, {Tiempo: 3000, Valor: 30.0}}, combinadas)
 }
 
 // ============================================================================
@@ -568,210 +584,6 @@ func TestBuscarSeriesPorPath_MultiplesNodos(t *testing.T) {
 }
 
 // ============================================================================
-// TESTS DE CONSULTAR PUNTO BORDE
-// ============================================================================
-
-// TestConsultarUltimoPuntoBorde_Exitoso verifica consulta exitosa al borde
-func TestConsultarUltimoPuntoBorde_Exitoso(t *testing.T) {
-	mockBorde := &mockClienteBorde{
-		respuestaPunto: crearRespuestaPuntoColumnar("/sensores/temp", 1000, 25.5),
-	}
-
-	m := &GestorDespachador{
-		clienteBorde: mockBorde,
-	}
-
-	nodo := tipos.Nodo{
-		NodoID:    "nodo1",
-		Direccion: "192.168.1.100",
-	}
-
-	resultado, err := m.consultarPuntoBorde(t.Context(), nodo, "/sensores/temp", nil, nil, 5*time.Second)
-
-	assert.NoError(t, err)
-	require.Len(t, resultado.Series, 1)
-	assert.Equal(t, "/sensores/temp", resultado.Series[0])
-	assert.Equal(t, int64(1000), resultado.Tiempos[0])
-	assert.Equal(t, 25.5, resultado.Valores[0])
-	t.Log("consultarPuntoBorde retorna resultado columnar correctamente")
-}
-
-// TestConsultarUltimoPuntoBorde_SinDatos verifica cuando no hay datos
-func TestConsultarUltimoPuntoBorde_SinDatos(t *testing.T) {
-	mockBorde := &mockClienteBorde{
-		respuestaPunto: crearRespuestaPuntoVacia(),
-	}
-
-	m := &GestorDespachador{
-		clienteBorde: mockBorde,
-	}
-
-	nodo := tipos.Nodo{
-		NodoID:    "nodo1",
-		Direccion: "192.168.1.100",
-	}
-
-	resultado, err := m.consultarPuntoBorde(t.Context(), nodo, "/sensores/temp", nil, nil, 5*time.Second)
-
-	assert.NoError(t, err)
-	assert.Empty(t, resultado.Series)
-	t.Log("consultarPuntoBorde retorna resultado vacío cuando no hay datos")
-}
-
-// TestConsultarUltimoPuntoBorde_ErrorConexion verifica manejo de error de conexion
-func TestConsultarUltimoPuntoBorde_ErrorConexion(t *testing.T) {
-	mockBorde := &mockClienteBorde{
-		err: assert.AnError,
-	}
-
-	m := &GestorDespachador{
-		clienteBorde: mockBorde,
-	}
-
-	nodo := tipos.Nodo{
-		NodoID:    "nodo1",
-		Direccion: "192.168.1.100",
-	}
-
-	_, err := m.consultarPuntoBorde(t.Context(), nodo, "/sensores/temp", nil, nil, 5*time.Second)
-
-	assert.Error(t, err)
-	t.Log("consultarPuntoBorde retorna error cuando hay falla de conexion")
-}
-
-// TestConsultarUltimoPuntoBorde_ErrorDelBorde verifica manejo de error reportado por el borde
-func TestConsultarUltimoPuntoBorde_ErrorDelBorde(t *testing.T) {
-	mockBorde := &mockClienteBorde{
-		respuestaPunto: &tipos.RespuestaConsultaPunto{
-			Error: "serie no encontrada",
-		},
-	}
-
-	m := &GestorDespachador{
-		clienteBorde: mockBorde,
-	}
-
-	nodo := tipos.Nodo{
-		NodoID:    "nodo1",
-		Direccion: "192.168.1.100",
-	}
-
-	_, err := m.consultarPuntoBorde(t.Context(), nodo, "/sensores/temp", nil, nil, 5*time.Second)
-
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "serie no encontrada")
-	t.Log("consultarPuntoBorde retorna error cuando el borde reporta error")
-}
-
-// ============================================================================
-// TESTS DE CONSULTAR BORDE CON TIMEOUT
-// ============================================================================
-
-// TestConsultarBordeConTimeout_Exitoso verifica consulta exitosa de rango
-func TestConsultarBordeConTimeout_Exitoso(t *testing.T) {
-	resultadoEsperado := tipos.ResultadoConsultaRango{
-		Series:  []string{"/sensores/temp"},
-		Tiempos: []int64{1000, 2000, 3000},
-		Valores: [][]interface{}{{10.0}, {20.0}, {30.0}},
-	}
-
-	mockBorde := &mockClienteBorde{
-		respuestaRango: &tipos.RespuestaConsultaRango{
-			Resultado: resultadoEsperado,
-			Error:     "",
-		},
-	}
-
-	m := &GestorDespachador{
-		clienteBorde: mockBorde,
-	}
-
-	nodo := tipos.Nodo{
-		NodoID:    "nodo1",
-		Direccion: "192.168.1.100",
-	}
-
-	resultado, err := m.consultarBordeConTimeout(t.Context(), nodo, "/sensores/temp", 1000, 3000, 5*time.Second)
-
-	assert.NoError(t, err)
-	assert.Len(t, resultado.Tiempos, 3)
-	assert.Equal(t, []string{"/sensores/temp"}, resultado.Series)
-	t.Log("consultarBordeConTimeout retorna resultado tabular correctamente")
-}
-
-// TestConsultarBordeConTimeout_SinDatos verifica respuesta vacia
-func TestConsultarBordeConTimeout_SinDatos(t *testing.T) {
-	mockBorde := &mockClienteBorde{
-		respuestaRango: &tipos.RespuestaConsultaRango{
-			Resultado: tipos.ResultadoConsultaRango{},
-			Error:     "",
-		},
-	}
-
-	m := &GestorDespachador{
-		clienteBorde: mockBorde,
-	}
-
-	nodo := tipos.Nodo{
-		NodoID:    "nodo1",
-		Direccion: "192.168.1.100",
-	}
-
-	resultado, err := m.consultarBordeConTimeout(t.Context(), nodo, "/sensores/temp", 1000, 3000, 5*time.Second)
-
-	assert.NoError(t, err)
-	assert.Empty(t, resultado.Tiempos)
-	t.Log("consultarBordeConTimeout retorna resultado vacío cuando no hay datos")
-}
-
-// TestConsultarBordeConTimeout_ErrorConexion verifica que un error de conexion se propaga
-func TestConsultarBordeConTimeout_ErrorConexion(t *testing.T) {
-	mockBorde := &mockClienteBorde{
-		err: assert.AnError,
-	}
-
-	m := &GestorDespachador{
-		clienteBorde: mockBorde,
-	}
-
-	nodo := tipos.Nodo{
-		NodoID:    "nodo1",
-		Direccion: "192.168.1.100",
-	}
-
-	resultado, err := m.consultarBordeConTimeout(t.Context(), nodo, "/sensores/temp", 1000, 3000, 5*time.Second)
-
-	assert.Error(t, err)
-	assert.Empty(t, resultado.Tiempos)
-	assert.Empty(t, resultado.Series)
-	t.Log("consultarBordeConTimeout propaga error de conexion")
-}
-
-// TestConsultarBordeConTimeout_ErrorDelBorde verifica manejo de error reportado por el borde
-func TestConsultarBordeConTimeout_ErrorDelBorde(t *testing.T) {
-	mockBorde := &mockClienteBorde{
-		respuestaRango: &tipos.RespuestaConsultaRango{
-			Error: "serie no existe",
-		},
-	}
-
-	m := &GestorDespachador{
-		clienteBorde: mockBorde,
-	}
-
-	nodo := tipos.Nodo{
-		NodoID:    "nodo1",
-		Direccion: "192.168.1.100",
-	}
-
-	_, err := m.consultarBordeConTimeout(t.Context(), nodo, "/sensores/temp", 1000, 3000, 5*time.Second)
-
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "serie no existe")
-	t.Log("consultarBordeConTimeout retorna error cuando el borde reporta error")
-}
-
-// ============================================================================
 // TESTS DE LISTAR BLOQUES EN RANGO
 // ============================================================================
 
@@ -1006,7 +818,7 @@ func TestConsultarRango_SerieNoEncontrada(t *testing.T) {
 // TestConsultarRango_SoloBorde verifica consulta cuando solo borde tiene datos
 func TestConsultarRango_SoloBorde(t *testing.T) {
 	mockBorde := &mockClienteBorde{
-		respuestaRango: &tipos.RespuestaConsultaRango{
+		respuestaRango: &respuestaRangoPrueba{
 			Resultado: tipos.ResultadoConsultaRango{
 				Series:  []string{"/sensores/temp"},
 				Tiempos: []int64{1000, 2000},
@@ -1088,7 +900,7 @@ func TestConsultarRango_BordeOffline(t *testing.T) {
 // TestConsultarRango_ErrorS3 verifica error critico cuando S3 falla
 func TestConsultarRango_ErrorS3(t *testing.T) {
 	mockBorde := &mockClienteBorde{
-		respuestaRango: &tipos.RespuestaConsultaRango{
+		respuestaRango: &respuestaRangoPrueba{
 			Resultado: tipos.ResultadoConsultaRango{},
 		},
 	}
@@ -1200,6 +1012,7 @@ func TestConsultarUltimoPunto_BordeOffline_SinDatosS3(t *testing.T) {
 
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "no se encontraron datos")
+	assert.Contains(t, err.Error(), "sin respuesta de nodo1")
 	t.Log("ConsultarUltimoPunto retorna error cuando no hay datos")
 }
 
@@ -1414,7 +1227,7 @@ func TestConsultarUltimoPunto_DesdeS3(t *testing.T) {
 
 	// Mock borde que no encuentra datos (retorna resultado vacío)
 	mockBorde := &mockClienteBorde{
-		respuestaPunto: crearRespuestaPuntoVacia(),
+		respuestaPunto: &respuestaPuntoPrueba{},
 	}
 
 	mockS3 := &mockClienteS3{
@@ -2333,7 +2146,7 @@ func TestConsultarAgregacionTemporal_OrdenCronologico(t *testing.T) {
 
 // TestCalcularAgregacionSimple_Vacio verifica error con slice vacio
 func TestCalcularAgregacionSimple_Vacio(t *testing.T) {
-	_, err := calcularAgregacionSimple([]float64{}, tipos.AgregacionPromedio)
+	_, err := agregacion.Simple([]float64{}, tipos.AgregacionPromedio)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "no hay valores")
 	t.Log("calcularAgregacionSimple retorna error con slice vacio")
@@ -2341,7 +2154,7 @@ func TestCalcularAgregacionSimple_Vacio(t *testing.T) {
 
 // TestCalcularAgregacionSimple_TipoInvalido verifica error con tipo invalido
 func TestCalcularAgregacionSimple_TipoInvalido(t *testing.T) {
-	_, err := calcularAgregacionSimple([]float64{1.0, 2.0}, "tipo_invalido")
+	_, err := agregacion.Simple([]float64{1.0, 2.0}, "tipo_invalido")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "no soportado")
 	t.Log("calcularAgregacionSimple retorna error con tipo invalido")
@@ -2519,7 +2332,7 @@ func TestConsultarAgregacion_Wildcard_MultiplesSeries(t *testing.T) {
 	// Tiempo 1000: serie1=10.0, serie2=15.0
 	// Tiempo 2000: serie1=20.0, serie2=25.0
 	mockBorde := &mockClienteBorde{
-		respuestaRango: &tipos.RespuestaConsultaRango{
+		respuestaRango: &respuestaRangoPrueba{
 			Resultado: tipos.ResultadoConsultaRango{
 				Series:  []string{"sensor_01/temp", "sensor_02/temp"},
 				Tiempos: []int64{1000, 2000},
@@ -2595,7 +2408,7 @@ func TestConsultarAgregacion_Wildcard_SinCoincidencias(t *testing.T) {
 func TestConsultarAgregacion_Wildcard_Suma(t *testing.T) {
 	// El mock retorna datos tabulares combinados para las 3 series (cada una con valor 10)
 	mockBorde := &mockClienteBorde{
-		respuestaRango: &tipos.RespuestaConsultaRango{
+		respuestaRango: &respuestaRangoPrueba{
 			Resultado: tipos.ResultadoConsultaRango{
 				Series:  []string{"sensor_01/temp", "sensor_02/temp", "sensor_03/temp"},
 				Tiempos: []int64{1000},
@@ -2646,7 +2459,7 @@ func TestConsultarAgregacion_Wildcard_Suma(t *testing.T) {
 func TestConsultarAgregacion_Wildcard_Count(t *testing.T) {
 	// 2 series x 2 mediciones = 4 valores totales
 	mockBorde := &mockClienteBorde{
-		respuestaRango: &tipos.RespuestaConsultaRango{
+		respuestaRango: &respuestaRangoPrueba{
 			Resultado: tipos.ResultadoConsultaRango{
 				Series:  []string{"sensor_01/temp", "sensor_02/temp"},
 				Tiempos: []int64{1000, 2000},
@@ -2697,7 +2510,7 @@ func TestConsultarAgregacionTemporal_Wildcard(t *testing.T) {
 	// Tiempo 100: serie1=10.0, serie2=15.0
 	// Tiempo 500: serie1=20.0, serie2=25.0
 	mockBorde := &mockClienteBorde{
-		respuestaRango: &tipos.RespuestaConsultaRango{
+		respuestaRango: &respuestaRangoPrueba{
 			Resultado: tipos.ResultadoConsultaRango{
 				Series:  []string{"sensor_01/temp", "sensor_02/temp"},
 				Tiempos: []int64{100, 500},
@@ -2772,7 +2585,7 @@ func TestConsultarAgregacionTemporal_Wildcard_SinCoincidencias(t *testing.T) {
 func TestConsultarAgregacionTemporal_Wildcard_MultipleBuckets(t *testing.T) {
 	// 2 series con datos en buckets diferentes
 	mockBorde := &mockClienteBorde{
-		respuestaRango: &tipos.RespuestaConsultaRango{
+		respuestaRango: &respuestaRangoPrueba{
 			Resultado: tipos.ResultadoConsultaRango{
 				Series:  []string{"sensor_01/temp", "sensor_02/temp"},
 				Tiempos: []int64{100, 1100}, // Bucket 1: [0, 1000), Bucket 2: [1000, 2000)
@@ -2981,7 +2794,7 @@ func TestConsultarAgregacion_MultiplesAgregaciones_Wildcard(t *testing.T) {
 	}
 
 	mockBorde := &mockClienteBorde{
-		respuestaRango: &tipos.RespuestaConsultaRango{
+		respuestaRango: &respuestaRangoPrueba{
 			Resultado: tipos.ResultadoConsultaRango{
 				Series:  []string{"sensor_01/temp", "sensor_02/temp"},
 				Tiempos: tiempos,

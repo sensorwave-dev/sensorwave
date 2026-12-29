@@ -100,38 +100,31 @@ func TestIntegracionMQTT_ConsultasBasicas(t *testing.T) {
 	ctx := t.Context()
 	nodoID := gestor.ObtenerNodoID()
 
-	rango, err := cliente.ConsultarRango(ctx, nodoID, "", tipos.SolicitudConsultaRango{
-		Serie:        serie,
-		TiempoInicio: ahora - int64(time.Second),
-		TiempoFin:    ahora + 10*int64(time.Second),
-	})
-	require.NoError(t, err)
-	require.NotNil(t, rango)
-	assert.NotEmpty(t, rango.Resultado.Tiempos)
+	for tipo, args := range map[tipos.TipoConsulta]tipos.ConsultaArgs{
+		tipos.ConsultaRango:      {},
+		tipos.ConsultaUltimo:     {},
+		tipos.ConsultaAgregacion: {Agregaciones: []tipos.TipoAgregacion{tipos.AgregacionPromedio, tipos.AgregacionMaximo}},
+		tipos.ConsultaAgregacionTemporal: {
+			Agregaciones: []tipos.TipoAgregacion{tipos.AgregacionPromedio}, Intervalo: int64(2 * time.Second),
+		},
+	} {
+		args.Series = []string{serie}
+		args.TiempoInicio, args.TiempoFin = ahora-int64(time.Second), ahora+10*int64(time.Second)
+		trozos := pedirSeries(t, cliente, ctx, nodoID, tipo, args)
+		require.Len(t, trozos, 1, tipo)
+		assert.Equal(t, serie, trozos[0].Serie, tipo)
+		assert.True(t, trozos[0].Completa, tipo)
+		assert.NotEmpty(t, trozos[0].Valores, tipo)
+	}
+}
 
-	ultimo, err := cliente.ConsultarUltimoPunto(ctx, nodoID, "", tipos.SolicitudConsultaPunto{Serie: serie})
-	require.NoError(t, err)
-	require.Len(t, ultimo.Resultado.Series, 1)
-	assert.Equal(t, serie, ultimo.Resultado.Series[0])
-
-	agreg, err := cliente.ConsultarAgregacion(ctx, nodoID, "", tipos.SolicitudConsultaAgregacion{
-		Serie:        serie,
-		TiempoInicio: ahora - int64(time.Second),
-		TiempoFin:    ahora + 10*int64(time.Second),
-		Agregaciones: []tipos.TipoAgregacion{tipos.AgregacionPromedio, tipos.AgregacionMaximo},
+func pedirSeries(t *testing.T, cliente *clienteBordeMQTT, ctx context.Context, nodoID string, tipo tipos.TipoConsulta, args tipos.ConsultaArgs) (trozos []tipos.TrozoSerie) {
+	err := cliente.ConsultarSeries(ctx, nodoID, 5*time.Second, tipo, args, func(t []tipos.TrozoSerie) error {
+		trozos = append(trozos, t...)
+		return nil
 	})
-	require.NoError(t, err)
-	assert.NotEmpty(t, agreg.Resultado.Valores)
-
-	agregT, err := cliente.ConsultarAgregacionTemporal(ctx, nodoID, "", tipos.SolicitudConsultaAgregacionTemporal{
-		Serie:        serie,
-		TiempoInicio: ahora - int64(time.Second),
-		TiempoFin:    ahora + 10*int64(time.Second),
-		Agregaciones: []tipos.TipoAgregacion{tipos.AgregacionPromedio},
-		Intervalo:    int64(2 * time.Second),
-	})
-	require.NoError(t, err)
-	assert.NotEmpty(t, agregT.Resultado.Valores)
+	assert.NoError(t, err, tipo)
+	return trozos
 }
 
 func TestIntegracionMQTT_DosDespachadoresAislados(t *testing.T) {
@@ -173,12 +166,12 @@ func TestIntegracionMQTT_DosDespachadoresAislados(t *testing.T) {
 	ch := make(chan resultado, 2)
 
 	go func() {
-		r, err := clienteA.ConsultarUltimoPunto(ctx, nodoID, "", tipos.SolicitudConsultaPunto{Serie: serie})
-		ch <- resultado{id: "a", err: err, ok: err == nil && len(r.Resultado.Series) == 1}
+		r := pedirSeries(t, clienteA, ctx, nodoID, tipos.ConsultaUltimo, tipos.ConsultaArgs{Series: []string{serie}})
+		ch <- resultado{id: "a", ok: len(r) == 1 && len(r[0].Valores) == 1}
 	}()
 	go func() {
-		r, err := clienteB.ConsultarUltimoPunto(ctx, nodoID, "", tipos.SolicitudConsultaPunto{Serie: serie})
-		ch <- resultado{id: "b", err: err, ok: err == nil && len(r.Resultado.Series) == 1}
+		r := pedirSeries(t, clienteB, ctx, nodoID, tipos.ConsultaUltimo, tipos.ConsultaArgs{Series: []string{serie}})
+		ch <- resultado{id: "b", ok: len(r) == 1 && len(r[0].Valores) == 1}
 	}()
 
 	for range 2 {
@@ -227,10 +220,8 @@ func TestIntegracionMQTT_CancelPublicaAlTimeout(t *testing.T) {
 
 	time.Sleep(300 * time.Millisecond)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 400*time.Millisecond)
-	defer cancel()
-
-	_, err = cliente.ConsultarUltimoPunto(ctx, nodoID, "", tipos.SolicitudConsultaPunto{Serie: "s"})
+	err = cliente.ConsultarSeries(t.Context(), nodoID, 400*time.Millisecond, tipos.ConsultaUltimo,
+		tipos.ConsultaArgs{Series: []string{"s"}}, func([]tipos.TrozoSerie) error { return nil })
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "timeout")
 
@@ -284,12 +275,11 @@ func TestIntegracionMQTT_CancelAntesDeSolicitudNoResponde(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 
 	solicitud := tipos.SolicitudControlConsulta{
-		Version:       1,
 		IDConsulta:    idConsulta,
 		IDNodo:        nodoID,
 		IDDespachador: idDespachador,
 		TipoConsulta:  tipos.ConsultaUltimo,
-		Argumentos:    tipos.ConsultaArgs{Serie: "serie/inexistente"},
+		Argumentos:    tipos.ConsultaArgs{Series: []string{"serie/inexistente"}},
 	}
 	payload, err := json.Marshal(solicitud)
 	require.NoError(t, err)

@@ -139,7 +139,6 @@ func (me *GestorBorde) AplicarComando(operacion tipos.OperacionComando, args tip
 // AplicarComando y, si salió bien, devuelve el catálogo nuevo.
 func (me *GestorBorde) aplicarComandoRemoto(solicitud tipos.SolicitudControlComando) (respuesta tipos.RespuestaControlComando) {
 	respuesta = tipos.RespuestaControlComando{
-		Version:   1,
 		IDComando: solicitud.IDComando,
 		IDNodo:    me.nodoID,
 	}
