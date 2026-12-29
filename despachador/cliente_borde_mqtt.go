@@ -21,6 +21,10 @@ import (
 // con el broker. Sin fijarla, paho llega a 10 minutos (N24).
 const maxEsperaReconexion = 60 * time.Second
 
+// esperaSuscripcion es lo que se espera cada acuse de una suscripción y, al
+// crear el despachador, la primera.
+const esperaSuscripcion = 10 * time.Second
+
 // clienteBordeMQTT implementa clienteBorde usando MQTT federado (swctl/#)
 type clienteBordeMQTT struct {
 	cliente       mqtt.Client
@@ -28,6 +32,11 @@ type clienteBordeMQTT struct {
 	consultas     map[string]*consultaPendiente
 	comandos      map[string]chan tipos.RespuestaControlComando
 	mu            sync.Mutex
+
+	avisos     *avisosCatalogo // Catálogos por releer
+	suscripto  chan struct{}   // Se cierra con la primera suscripción
+	finalizado chan struct{}
+	cierre     sync.Once
 }
 
 // consultaPendiente guarda los mensajes de un nodo hasta que los lee quien hizo
@@ -78,6 +87,14 @@ func generarIDDespachador() string {
 // nuevoClienteBordeMQTT crea un cliente MQTT para comunicación federada con bordes
 func nuevoClienteBordeMQTT(broker string) (*clienteBordeMQTT, error) {
 	idDespachador := generarIDDespachador()
+	cb := &clienteBordeMQTT{
+		idDespachador: idDespachador,
+		consultas:     make(map[string]*consultaPendiente),
+		comandos:      make(map[string]chan tipos.RespuestaControlComando),
+		avisos:        nuevosAvisosCatalogo(),
+		suscripto:     make(chan struct{}),
+		finalizado:    make(chan struct{}),
+	}
 	opciones := mqtt.NewClientOptions().
 		AddBroker(broker).
 		SetClientID("sw-despachador-" + idDespachador).
@@ -85,34 +102,76 @@ func nuevoClienteBordeMQTT(broker string) (*clienteBordeMQTT, error) {
 		SetMaxReconnectInterval(maxEsperaReconexion).
 		SetResumeSubs(true).
 		SetConnectRetry(false).
-		SetConnectTimeout(5 * time.Second)
+		SetConnectTimeout(5 * time.Second).
+		SetOnConnectHandler(cb.suscribir).
+		SetConnectionLostHandler(func(_ mqtt.Client, err error) {
+			log.Printf("Se perdió la conexión con el broker %s (se reintenta): %v", broker, err)
+		})
 
-	cliente := mqtt.NewClient(opciones)
-	if token := cliente.Connect(); token.Wait() && token.Error() != nil {
+	cb.cliente = mqtt.NewClient(opciones)
+	if token := cb.cliente.Connect(); token.Wait() && token.Error() != nil {
 		return nil, fmt.Errorf("error conectando al broker MQTT: %w", token.Error())
 	}
-
-	cb := &clienteBordeMQTT{
-		cliente:       cliente,
-		idDespachador: idDespachador,
-		consultas:     make(map[string]*consultaPendiente),
-		comandos:      make(map[string]chan tipos.RespuestaControlComando),
-	}
-
-	filtros := map[string]byte{
-		tipos.ConstruirTopicoRespuestasDespachador(idDespachador): 1,
-		tipos.ConstruirTopicoComandosDespachador(idDespachador):   1,
-	}
-	token := cliente.SubscribeMultiple(filtros, cb.manejarRespuesta)
-	if token.Wait() && token.Error() != nil {
-		return nil, fmt.Errorf("error suscribiéndose a respuestas: %w", token.Error())
+	select {
+	case <-cb.suscripto:
+	case <-time.After(esperaSuscripcion):
+		cb.cerrar()
+		return nil, fmt.Errorf("el broker %s no confirmó las suscripciones en %v", broker, esperaSuscripcion)
 	}
 
 	log.Printf("Cliente borde MQTT federado conectado a %s (id_despachador=%s)", broker, idDespachador)
 	return cb, nil
 }
 
+// suscribir pide las respuestas para esta réplica y los avisos de los nodos.
+// Corre en cada conexión: con sesión limpia el broker olvida las suscripciones
+// al cortarse, y paho no las repite (N31).
+func (cb *clienteBordeMQTT) suscribir(cliente mqtt.Client) {
+	filtros := map[string]byte{
+		tipos.ConstruirTopicoRespuestasDespachador(cb.idDespachador): 1,
+		tipos.ConstruirTopicoComandosDespachador(cb.idDespachador):   1,
+		tipos.ConstruirTopicoCatalogoNodo("+"):                       0,
+	}
+	for {
+		token := cliente.SubscribeMultiple(filtros, cb.manejarMensaje)
+		if token.WaitTimeout(esperaSuscripcion) && token.Error() == nil {
+			break
+		}
+		log.Printf("No se pudo suscribir a las respuestas de los nodos (se reintenta): %v", token.Error())
+		select {
+		case <-cb.finalizado:
+			return
+		case <-time.After(time.Second):
+		}
+		if !cliente.IsConnectionOpen() {
+			return // la próxima conexión vuelve a suscribir
+		}
+	}
+	select {
+	case <-cb.suscripto:
+		log.Printf("Reconectado al broker: se releen los catálogos")
+		cb.avisos.releerTodo() // durante el corte se perdieron avisos
+	default:
+		close(cb.suscripto)
+	}
+}
+
+func (cb *clienteBordeMQTT) manejarMensaje(cliente mqtt.Client, msg mqtt.Message) {
+	// swctl/nodos/{idNodo}/catalogo
+	if partes := strings.Split(msg.Topic(), "/"); len(partes) == 4 && partes[1] == "nodos" && partes[3] == "catalogo" {
+		var aviso tipos.AvisoCatalogo
+		if err := json.Unmarshal(msg.Payload(), &aviso); err != nil || partes[2] == "" || aviso.IDNodo != partes[2] {
+			log.Printf("Aviso de catálogo inválido en %s", msg.Topic())
+			return
+		}
+		cb.avisos.agregar(aviso.IDNodo, aviso.ETag)
+		return
+	}
+	cb.manejarRespuesta(cliente, msg)
+}
+
 func (cb *clienteBordeMQTT) cerrar() {
+	cb.cierre.Do(func() { close(cb.finalizado) })
 	if cb.cliente != nil && cb.cliente.IsConnected() {
 		cb.cliente.Disconnect(250)
 	}

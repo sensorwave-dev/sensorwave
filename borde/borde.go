@@ -60,6 +60,11 @@ type GestorBorde struct {
 	muCicloS3    sync.Mutex            // Una sola vuelta a la vez; protege los dos campos siguientes
 	bucketListo  bool                  // El bucket ya se verificó
 	ultimaSubida time.Time             // Último intento de subir el catálogo
+
+	// Aviso de catálogo al despachador. Son atómicos porque el ciclo de S3 y la
+	// conexión con el broker avanzan por separado.
+	etagCatalogo atomic.Pointer[string]         // ETag del último catálogo subido; nil si no se subió ninguno
+	avisador     atomic.Pointer[federacionMQTT] // Federación activa; nil sin federación
 }
 
 type errorValidacion struct {

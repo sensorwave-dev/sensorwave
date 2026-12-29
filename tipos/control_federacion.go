@@ -208,3 +208,23 @@ func ConstruirTopicoComandoRespuesta(idDespachador, idComando string) string {
 func ConstruirTopicoComandosDespachador(idDespachador string) string {
 	return fmt.Sprintf("swctl/despachadores/%s/comandos/#", idDespachador)
 }
+
+// ============================================================================
+// AVISO DE CATÁLOGO
+// ============================================================================
+
+// TopicoCatalogoNodo es donde un nodo avisa que subió un catálogo nuevo a S3.
+const TopicoCatalogoNodo = "swctl/nodos/%s/catalogo"
+
+// AvisoCatalogo dice que cambió el catálogo de un nodo (nodos/{id}.json en S3).
+// No lo contiene: el despachador lo lee de S3.
+type AvisoCatalogo struct {
+	IDNodo string `json:"id_nodo"`
+	ETag   string `json:"etag"` // El que devolvió S3 al subirlo; vacío si no lo informó
+}
+
+// ConstruirTopicoCatalogoNodo construye el tópico del aviso de un nodo. Con "+"
+// es el filtro para recibir los de todos.
+func ConstruirTopicoCatalogoNodo(idNodo string) string {
+	return fmt.Sprintf(TopicoCatalogoNodo, idNodo)
+}

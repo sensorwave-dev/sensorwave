@@ -187,6 +187,9 @@ func crearConOpciones(opts opcionesInternas) (*GestorDespachador, error) {
 
 	// Iniciar gorutina que sincroniza periódicamente los nodos
 	go gestor.monitorearNodos()
+	if cb, ok := bordeClient.(*clienteBordeMQTT); ok {
+		go gestor.atenderAvisos(cb.avisos)
+	}
 
 	log.Printf("Conectado a S3 en %s (bucket: %s)", cfg.Endpoint, cfg.Bucket)
 	log.Printf("Despachador iniciado")
@@ -437,7 +440,7 @@ func (m *GestorDespachador) cargarNodosDesdeS3() error {
 		if sinRespuesta {
 			continue // Cada descarga esperaría el límite completo
 		}
-		nodo, err := m.descargarCatalogo(archivo.clave)
+		nodo, _, err := m.descargarCatalogo(archivo.clave)
 		if err != nil {
 			log.Printf("Error leyendo nodo %s: %v", archivo.clave, err)
 			sinRespuesta = errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
@@ -456,10 +459,7 @@ func (m *GestorDespachador) cargarNodosDesdeS3() error {
 	for _, leido := range leidos {
 		actual, existe := m.nodos[leido.nodoID]
 		nuevo := descargados[leido.nodoID]
-		// Entre dos catálogos de S3 vale el último, sin mirar la hora del nodo,
-		// que puede estar atrasada. El que llegó con un comando puede ser más
-		// nuevo que el que el nodo subió hasta ahora.
-		if nuevo != nil && (!existe || !m.deComando[leido.nodoID] || actual.Actualizado <= nuevo.Actualizado) {
+		if nuevo != nil && m.reemplaza(nuevo) {
 			nodos[leido.nodoID] = nuevo
 			continue
 		}
@@ -495,7 +495,7 @@ func (m *GestorDespachador) listarCatalogos() ([]archivoCatalogo, error) {
 		}
 		for _, obj := range result.Contents {
 			if obj.Key != nil {
-				archivos = append(archivos, archivoCatalogo{clave: *obj.Key, etag: aws.ToString(obj.ETag)})
+				archivos = append(archivos, archivoCatalogo{clave: *obj.Key, etag: normalizarETag(aws.ToString(obj.ETag))})
 			}
 		}
 		if result.IsTruncated == nil || !*result.IsTruncated {
@@ -505,7 +505,8 @@ func (m *GestorDespachador) listarCatalogos() ([]archivoCatalogo, error) {
 	}
 }
 
-func (m *GestorDespachador) descargarCatalogo(clave string) (*tipos.Nodo, error) {
+// descargarCatalogo lee un catálogo y devuelve también el ETag de lo leído.
+func (m *GestorDespachador) descargarCatalogo(clave string) (nodo *tipos.Nodo, etag string, err error) {
 	ctx, cancelar := m.contextoCatalogo()
 	defer cancelar()
 	salida, err := m.s3.GetObject(ctx, &s3.GetObjectInput{
@@ -513,21 +514,20 @@ func (m *GestorDespachador) descargarCatalogo(clave string) (*tipos.Nodo, error)
 		Key:    aws.String(clave),
 	})
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer salida.Body.Close()
 	datos, err := io.ReadAll(salida.Body)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	var nodo tipos.Nodo
 	if err := json.Unmarshal(datos, &nodo); err != nil {
-		return nil, fmt.Errorf("catálogo dañado: %w", err)
+		return nil, "", fmt.Errorf("catálogo dañado: %w", err)
 	}
-	if nodo.NodoID == "" {
-		return nil, errors.New("catálogo dañado: falta el ID del nodo")
+	if nodo == nil || nodo.NodoID == "" {
+		return nil, "", errors.New("catálogo dañado: falta el ID del nodo")
 	}
-	return &nodo, nil
+	return nodo, normalizarETag(aws.ToString(salida.ETag)), nil
 }
 
 // contextoCatalogo es el contexto de una operación al leer el catálogo: con

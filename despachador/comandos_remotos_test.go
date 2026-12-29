@@ -46,6 +46,9 @@ type s3Memoria struct {
 	gets  []string // Claves descargadas
 }
 
+// etagDe es el ETag de un objeto, entre comillas como lo devuelve S3.
+func etagDe(datos []byte) string { return fmt.Sprintf(`"%x"`, md5.Sum(datos)) }
+
 func nuevoS3() *s3Memoria { return &s3Memoria{datos: map[string][]byte{}} }
 
 func (m *s3Memoria) HeadBucket(context.Context, *s3.HeadBucketInput, ...func(*s3.Options)) (*s3.HeadBucketOutput, error) {
@@ -66,7 +69,7 @@ func (m *s3Memoria) ListObjectsV2(_ context.Context, in *s3.ListObjectsV2Input, 
 	sort.Strings(claves)
 	out := &s3.ListObjectsV2Output{IsTruncated: aws.Bool(false)}
 	for _, k := range claves {
-		out.Contents = append(out.Contents, s3types.Object{Key: aws.String(k), ETag: aws.String(fmt.Sprintf("%x", md5.Sum(m.datos[k])))})
+		out.Contents = append(out.Contents, s3types.Object{Key: aws.String(k), ETag: aws.String(etagDe(m.datos[k]))})
 	}
 	return out, nil
 }
@@ -78,7 +81,7 @@ func (m *s3Memoria) GetObject(_ context.Context, in *s3.GetObjectInput, _ ...fun
 	if !ok {
 		return nil, &s3types.NoSuchKey{}
 	}
-	return &s3.GetObjectOutput{Body: io.NopCloser(bytes.NewReader(d))}, nil
+	return &s3.GetObjectOutput{Body: io.NopCloser(bytes.NewReader(d)), ETag: aws.String(etagDe(d))}, nil
 }
 func (m *s3Memoria) PutObject(_ context.Context, in *s3.PutObjectInput, _ ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
 	d, err := io.ReadAll(in.Body)
@@ -88,7 +91,7 @@ func (m *s3Memoria) PutObject(_ context.Context, in *s3.PutObjectInput, _ ...fun
 	m.mu.Lock()
 	m.datos[aws.ToString(in.Key)] = d
 	m.mu.Unlock()
-	return &s3.PutObjectOutput{}, nil
+	return &s3.PutObjectOutput{ETag: aws.String(etagDe(d))}, nil
 }
 func (m *s3Memoria) DeleteObject(_ context.Context, in *s3.DeleteObjectInput, _ ...func(*s3.Options)) (*s3.DeleteObjectOutput, error) {
 	m.mu.Lock()
@@ -124,6 +127,14 @@ func iniciarBrokerCon(t *testing.T, maxBytes uint32) string {
 	require.NoError(t, err)
 	direccion := l.Addr().String()
 	l.Close()
+	srv := iniciarBrokerEn(t, direccion, maxBytes)
+	t.Cleanup(func() { _ = srv.Close() })
+	return "tcp://" + direccion
+}
+
+// iniciarBrokerEn usa una dirección fija, para poder reiniciarlo. No lo cierra.
+func iniciarBrokerEn(t *testing.T, direccion string, maxBytes uint32) *mochi.Server {
+	t.Helper()
 	capacidades := mochi.NewDefaultServerCapabilities()
 	capacidades.MaximumPacketSize = maxBytes
 	srv := mochi.New(&mochi.Options{Capabilities: capacidades, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
@@ -131,8 +142,7 @@ func iniciarBrokerCon(t *testing.T, maxBytes uint32) string {
 	tcp := listeners.NewTCP(listeners.Config{ID: "tcp", Address: direccion})
 	require.NoError(t, srv.AddListener(&listenerPrueba{TCP: tcp, srv: srv}))
 	require.NoError(t, srv.Serve())
-	t.Cleanup(func() { _ = srv.Close() })
-	return "tcp://" + direccion
+	return srv
 }
 
 // listenerPrueba evita un bloqueo de mochi v2.7.9 al cerrar: el listener TCP

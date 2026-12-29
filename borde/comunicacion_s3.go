@@ -47,7 +47,7 @@ func (me *GestorBorde) registrarEnS3() error {
 
 	ctx, cancelar := me.contextoS3()
 	defer cancelar()
-	_, err = me.clienteS3.PutObject(ctx, &s3.PutObjectInput{
+	salida, err := me.clienteS3.PutObject(ctx, &s3.PutObjectInput{
 		Bucket:      aws.String(me.configS3.Bucket),
 		Key:         aws.String(nombreArchivo),
 		Body:        bytes.NewReader(registroJSON),
@@ -55,6 +55,16 @@ func (me *GestorBorde) registrarEnS3() error {
 	})
 	if err != nil {
 		return fmt.Errorf("error al registrar nodo en S3: %w", err)
+	}
+
+	// El aviso va después de subir: antes, el despachador leería el anterior.
+	etag := ""
+	if salida != nil {
+		etag = aws.ToString(salida.ETag)
+	}
+	me.etagCatalogo.Store(&etag)
+	if f := me.avisador.Load(); f != nil {
+		f.avisarCatalogo()
 	}
 
 	log.Printf("Nodo %s registrado exitosamente en S3 con %d series y %d reglas", me.nodoID, len(series), len(reglas))

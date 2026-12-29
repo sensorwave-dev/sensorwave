@@ -105,6 +105,7 @@ func (me *GestorBorde) iniciarFederacionMQTT(broker string) (*federacionMQTT, er
 	}
 
 	f.cliente = mqtt.NewClient(opciones)
+	me.avisador.Store(f)
 	f.cliente.Connect()
 
 	f.wg.Add(1)
@@ -127,6 +128,7 @@ func (f *federacionMQTT) suscribir(cliente mqtt.Client) {
 		token := cliente.SubscribeMultiple(topicos, f.manejarMensaje)
 		if token.WaitTimeout(esperaActivarFederacion) && token.Error() == nil {
 			f.primeraConexion.Do(func() { close(f.conectada) })
+			f.avisarCatalogo() // pudo cambiar mientras no había conexión
 			log.Printf("Federación MQTT activa para el nodo %s", f.gestor.nodoID)
 			return
 		}
@@ -143,8 +145,26 @@ func (f *federacionMQTT) suscribir(cliente mqtt.Client) {
 	}
 }
 
+// avisarCatalogo les dice a los despachadores que hay un catálogo nuevo en S3.
+// No espera al broker. Sin conexión no hace nada: al conectar se avisa el
+// vigente, y además el despachador relee S3 cada tanto.
+func (f *federacionMQTT) avisarCatalogo() {
+	etag := f.gestor.etagCatalogo.Load()
+	if etag == nil || !f.cliente.IsConnectionOpen() {
+		return
+	}
+	datos, err := json.Marshal(tipos.AvisoCatalogo{IDNodo: f.gestor.nodoID, ETag: *etag})
+	if err != nil {
+		return
+	}
+	// Publish puede demorar si la conexión se está cayendo. QoS 0: así paho no
+	// guarda avisos viejos para después.
+	go f.cliente.Publish(tipos.ConstruirTopicoCatalogoNodo(f.gestor.nodoID), 0, false, datos)
+}
+
 // cerrar detiene la federación MQTT de forma ordenada.
 func (f *federacionMQTT) cerrar() {
+	f.gestor.avisador.CompareAndSwap(f, nil)
 	close(f.finalizado)
 	f.wg.Wait()
 	if f.cliente != nil && f.cliente.IsConnected() {

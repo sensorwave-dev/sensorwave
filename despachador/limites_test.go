@@ -120,7 +120,11 @@ func (m *s3Memoria) GetObject(ctx context.Context, p *s3.GetObjectInput, _ ...fu
 	if !ok {
 		return nil, &s3types.NoSuchKey{}
 	}
-	return &s3.GetObjectOutput{Body: io.NopCloser(bytes.NewReader(datos))}, nil
+	sal := &s3.GetObjectOutput{Body: io.NopCloser(bytes.NewReader(datos))}
+	if !m.sinETag {
+		sal.ETag = aws.String(fmt.Sprintf(`"%x"`, md5.Sum(datos)))
+	}
+	return sal, nil
 }
 
 func serieLimites(i int) tipos.Serie {
