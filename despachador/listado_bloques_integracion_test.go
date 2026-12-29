@@ -88,10 +88,12 @@ func TestListado_NodoReal(t *testing.T) {
 	}
 	serie1 := norte.Catalogo().Series["sensor1/humedad"].SerieId
 	serie2 := norte.Catalogo().Series["sensor2/humedad"].SerieId
+	// Son 100 bloques y cada uno se fuerza al disco: con el disco ocupado,
+	// cada uno puede tardar más de medio segundo.
 	require.Eventually(t, func() bool {
 		norte.EjecutarCicloS3()
 		return bloques(serie1) == puntos/10 && bloques(serie2) == puntos/10
-	}, 20*time.Second, 50*time.Millisecond)
+	}, 90*time.Second, 50*time.Millisecond)
 
 	d := e.iniciarDespachador(t)
 	comprobar := func(t *testing.T) {

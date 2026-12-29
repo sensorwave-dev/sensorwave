@@ -238,9 +238,9 @@ func TestCierreParcial_SensorMasLentoQueElPlazo(t *testing.T) {
 	}
 }
 
-// Con un valor negativo, ningún silencio cierra el bloque.
-func TestCierreParcial_Desactivado(t *testing.T) {
-	enCadaMotor(t, Opciones{CierreBloqueParcial: -1}, func(t *testing.T, g *GestorBorde, r *relojSimulado) {
+// Con un plazo mayor que el silencio, el bloque sigue abierto.
+func TestCierreParcial_PlazoMuyLargo(t *testing.T) {
+	enCadaMotor(t, Opciones{CierreBloqueParcial: 365 * 24 * time.Hour}, func(t *testing.T, g *GestorBorde, r *relojSimulado) {
 		require.NoError(t, g.CrearSerie(serieDe48("norte/temp")))
 		r.medirCada("norte/temp", time.Hour, 5)
 		r.pasar(60 * 24 * time.Hour)

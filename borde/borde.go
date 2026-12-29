@@ -34,7 +34,6 @@ type GestorBorde struct {
 	finalizado      chan struct{}     // Canal para señalizar cierre del gestor
 	federacion      *federacionMQTT   // Worker de federación MQTT (nil si no está activo)
 	comandosRemotos bool              // Acepta comandos de administración por el plano de control
-	intervaloS3     time.Duration     // Ciclo de registro, borrados pendientes y migración
 	cierre          sync.Once         // La segunda llamada a Cerrar no cierra canales
 	muIngesta       sync.Mutex        // Protege cerrado frente a Insertar en curso
 	cerrado         bool              // Insertar y las consultas devuelven un error
@@ -379,6 +378,10 @@ func (me *GestorBorde) comprimirPuntos(mediciones []tipos.Medicion, serie tipos.
 
 // Opciones configura la creación de un GestorBorde.
 // ConfigS3 es opcional (nil = modo desconectado sin sincronización con nube).
+//
+// Toda opción numérica sigue una regla: sin especificar (cero) usa su valor por
+// defecto, y un negativo es un error al crear. Quien no quiera un límite escribe
+// un valor grande.
 type Opciones struct {
 	NombreDB    string                 // Directorio del almacenamiento local (requerido)
 	Motor       string                 // Motor de almacenamiento. Vacío o "pebble" abre Pebble. "sqlite" abre SQLite dentro de ese directorio.
@@ -386,22 +389,22 @@ type Opciones struct {
 	BrokerMQTT  string                 // Broker MQTT para federación con la nube (requerido solo si ConfigS3 != nil)
 	ConfigS3    *tipos.ConfiguracionS3 // nil = modo local sin nube (debe ser explícito si se usa)
 	Tags        map[string]string      // Metadatos libres del nodo (nombre, ubicación, etc.)
-	IntervaloS3 time.Duration          // Ciclo de subida: registro del nodo, borrados pendientes y subida de los bloques vencidos. Cero usa 5 minutos.
+	IntervaloS3 time.Duration          // Ciclo de subida: registro del nodo, borrados pendientes y subida de los bloques vencidos. Por defecto, 5 minutos.
 
 	// IntervaloMantenimiento es el ciclo que cierra bloques parciales y
 	// controla LimiteAlmacenLocal. Corre siempre, con o sin S3, y no depende
-	// de IntervaloS3: una subida diaria no deja el disco sin control. Cero
-	// usa 5 minutos.
+	// de IntervaloS3: una subida diaria no deja el disco sin control. Por
+	// defecto, 5 minutos.
 	IntervaloMantenimiento time.Duration
 
 	// IntervaloSincronizacion es cada cuánto se fuerzan al disco los puntos
-	// nuevos. Cero (por defecto): cada punto, y un corte de luz no pierde
+	// nuevos. Por defecto (cero), cada punto, y un corte de luz no pierde
 	// ninguno aceptado. Mayor que cero: Insertar no espera al disco y un corte
 	// de luz puede perder hasta ese intervalo; cuida las tarjetas SD, si es
 	// mayor que la separación entre puntos. No tiene máximo, pero más de un
 	// minuto ahorra poco: el sistema operativo escribe por su cuenta (Linux,
 	// cada unos 30 s), sin que eso sea una garantía. Series, reglas y bloques
-	// se fuerzan siempre. Negativo: error.
+	// se fuerzan siempre.
 	IntervaloSincronizacion time.Duration
 
 	// CierreBloqueParcial: si una serie lleva más que esto sin recibir datos,
@@ -410,11 +413,11 @@ type Opciones struct {
 	// en el nodo. Mientras el sensor siga enviando, el bloque espera hasta
 	// completar TamañoBloque. Es un valor para todo el nodo, pero el silencio
 	// se mide en cada serie: conviene 2 o 3 veces el intervalo del sensor más
-	// lento. Cero usa 24 horas; un valor negativo lo desactiva.
+	// lento. Por defecto, 24 horas.
 	CierreBloqueParcial time.Duration
 
 	// LimiteAlmacenLocal es el máximo de bytes de bloques comprimidos en el
-	// nodo; cero = sin límite. No cuenta la ingesta, los catálogos ni el
+	// nodo. Por defecto, sin límite: en producción conviene fijarlo. No cuenta la ingesta, los catálogos ni el
 	// espacio que el motor libera recién al compactar: el uso real del disco
 	// es mayor, así que conviene dejar margen (por ejemplo, la mitad del
 	// espacio libre). Al superarlo, primero se suben antes de tiempo los
@@ -433,16 +436,14 @@ type Opciones struct {
 	TiempoMinimoValido time.Time
 
 	// ToleranciaFuturo: se rechaza una medición posterior a ahora más esto.
-	// Cero usa 10 minutos.
+	// Por defecto, 10 minutos.
 	ToleranciaFuturo time.Duration
 
 	// PlazoAccion es lo que se espera a que termine cada acción de una regla,
 	// incluida la espera de otras órdenes al mismo destino. Si vence, la acción
 	// falló: la regla sigue con la siguiente y esta se reintenta. Hace falta
 	// subirlo solo si un ejecutor tarda más, por ejemplo uno que espera la
-	// confirmación de una válvula lenta. Cero usa 30 segundos. Negativo, sin
-	// límite: si el ejecutor se cuelga, las acciones siguientes de esa regla
-	// no se ejecutan nunca.
+	// confirmación de una válvula lenta. Por defecto, 30 segundos.
 	PlazoAccion time.Duration
 
 	// AceptarComandosRemotos permite que el despachador cambie series, reglas y
@@ -624,9 +625,7 @@ func Crear(opts Opciones) (*GestorBorde, error) {
 	// Restaurar qué grupos de cada regla ya dispararon (series swctl/reglas/...),
 	// para no repetir acciones después de un reinicio.
 	gestor.motorReglas.restaurarDisparos()
-	if opts.PlazoAccion != 0 {
-		gestor.motorReglas.plazo = opts.PlazoAccion
-	}
+	gestor.motorReglas.plazo = local.plazoAccion
 
 	// El mantenimiento local corre siempre: cierra bloques parciales y
 	// controla el límite, con o sin S3.
@@ -636,10 +635,6 @@ func Crear(opts Opciones) (*GestorBorde, error) {
 
 	// Si quedó un cliente S3, el ciclo registra el nodo, reintenta borrados y migra bloques.
 	if gestor.clienteS3 != nil {
-		gestor.intervaloS3 = opts.IntervaloS3
-		if gestor.intervaloS3 <= 0 {
-			gestor.intervaloS3 = 5 * time.Minute
-		}
 		gestor.iniciarCicloS3()
 	}
 

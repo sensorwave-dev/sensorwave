@@ -126,7 +126,7 @@ func crearNodoConS3(t *testing.T, cliente tipos.ClienteS3, bucket string) (*Gest
 	g.clienteS3 = cliente
 	g.configS3 = tipos.ConfiguracionS3{Bucket: bucket}
 	g.esperaAviso = 50 * time.Millisecond
-	g.intervaloS3 = time.Hour
+	g.local.intervaloS3 = time.Hour
 	g.iniciarCicloS3()
 	t.Cleanup(g.Cerrar)
 	reg := &registroAcciones{}

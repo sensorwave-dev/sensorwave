@@ -196,7 +196,7 @@ type MotorReglas struct {
 	ahora         func() time.Time     // Reloj; con mu
 	inicio        time.Time            // Cuándo arrancó el motor; con mu
 	altas         map[string]time.Time // Series creadas desde entonces; con mu
-	plazo         time.Duration        // Opciones.PlazoAccion; <= 0, sin límite; con mu
+	plazo         time.Duration        // Opciones.PlazoAccion; con mu
 	muMarcas      sync.Mutex
 	marcadas      map[string]bool     // Reglas por evaluar; true = además reintenta
 	afectadas     map[string][]string // Serie -> reglas que la usan

@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sensorwave-dev/sensorwave/internal/opciones"
 	"github.com/sensorwave-dev/sensorwave/tipos"
 )
 
@@ -44,6 +45,7 @@ func (p PoliticaLlenado) String() string {
 const (
 	cierreBloqueParcialPorDefecto    = 24 * time.Hour
 	intervaloMantenimientoPorDefecto = 5 * time.Minute
+	intervaloS3PorDefecto            = 5 * time.Minute
 	toleranciaFuturoPorDefecto       = 10 * time.Minute
 	esperaLogFueraDeRango            = time.Minute
 )
@@ -62,59 +64,53 @@ var (
 	ErrAlmacenLleno = errors.New("almacenamiento local lleno: se rechazan mediciones nuevas hasta liberar espacio")
 )
 
-// configLocal son las opciones del almacenamiento local, ya con sus valores por
-// defecto.
+// configLocal son las opciones numéricas del nodo y las del almacenamiento
+// local, ya validadas y con sus valores por defecto.
 type configLocal struct {
-	cierreParcial time.Duration // < 0: no se cierran bloques parciales
-	limite        int64         // 0: sin límite
+	cierreParcial time.Duration
+	limite        int64 // 0: sin límite
 	alLlenarse    PoliticaLlenado
 	intervalo     time.Duration
+	intervaloS3   time.Duration // Ciclo de registro, borrados pendientes y migración
 	tiempoMinimo  int64
 	tolerancia    time.Duration
+	plazoAccion   time.Duration
 
 	sincronizacion time.Duration // 0: cada punto se fuerza al disco
 }
 
 func nuevaConfigLocal(opts Opciones) (configLocal, error) {
-	cfg := configLocal{
-		cierreParcial: opts.CierreBloqueParcial,
-		limite:        opts.LimiteAlmacenLocal,
-		alLlenarse:    opts.AlLlenarse,
-		intervalo:     opts.IntervaloMantenimiento,
-		tiempoMinimo:  tiempoMinimoPorDefecto.UnixNano(),
-		tolerancia:    opts.ToleranciaFuturo,
-
-		sincronizacion: opts.IntervaloSincronizacion,
+	cfg := configLocal{alLlenarse: opts.AlLlenarse, tiempoMinimo: tiempoMinimoPorDefecto.UnixNano()}
+	for _, o := range []struct {
+		nombre     string
+		destino    *time.Duration
+		valor      time.Duration
+		porDefecto time.Duration
+	}{
+		{"CierreBloqueParcial", &cfg.cierreParcial, opts.CierreBloqueParcial, cierreBloqueParcialPorDefecto},
+		{"IntervaloMantenimiento", &cfg.intervalo, opts.IntervaloMantenimiento, intervaloMantenimientoPorDefecto},
+		{"IntervaloS3", &cfg.intervaloS3, opts.IntervaloS3, intervaloS3PorDefecto},
+		{"IntervaloSincronizacion", &cfg.sincronizacion, opts.IntervaloSincronizacion, 0},
+		{"ToleranciaFuturo", &cfg.tolerancia, opts.ToleranciaFuturo, toleranciaFuturoPorDefecto},
+		{"PlazoAccion", &cfg.plazoAccion, opts.PlazoAccion, plazoAccionPorDefecto},
+	} {
+		var err error
+		if *o.destino, err = opciones.Valor(o.nombre, o.valor, o.porDefecto); err != nil {
+			return cfg, err
+		}
 	}
-	if cfg.sincronizacion < 0 {
-		return cfg, fmt.Errorf("IntervaloSincronizacion no puede ser negativo: %v", cfg.sincronizacion)
-	}
-	if cfg.cierreParcial == 0 {
-		cfg.cierreParcial = cierreBloqueParcialPorDefecto
-	}
-	if cfg.limite < 0 {
-		return cfg, fmt.Errorf("LimiteAlmacenLocal no puede ser negativo: %d", cfg.limite)
+	var err error
+	if cfg.limite, err = opciones.Valor("LimiteAlmacenLocal", opts.LimiteAlmacenLocal, 0); err != nil {
+		return cfg, err
 	}
 	if cfg.alLlenarse != DescartarMasViejo && cfg.alLlenarse != RechazarNuevos {
 		return cfg, fmt.Errorf("AlLlenarse inválido: %d", int(cfg.alLlenarse))
-	}
-	if cfg.intervalo < 0 {
-		return cfg, fmt.Errorf("IntervaloMantenimiento no puede ser negativo: %v", cfg.intervalo)
-	}
-	if cfg.intervalo == 0 {
-		cfg.intervalo = intervaloMantenimientoPorDefecto
 	}
 	if !opts.TiempoMinimoValido.IsZero() {
 		if opts.TiempoMinimoValido.Before(time.Unix(0, 0)) {
 			return cfg, fmt.Errorf("TiempoMinimoValido no puede ser anterior a 1970: %v", opts.TiempoMinimoValido)
 		}
 		cfg.tiempoMinimo = opts.TiempoMinimoValido.UnixNano()
-	}
-	if cfg.tolerancia < 0 {
-		return cfg, fmt.Errorf("ToleranciaFuturo no puede ser negativa: %v", cfg.tolerancia)
-	}
-	if cfg.tolerancia == 0 {
-		cfg.tolerancia = toleranciaFuturoPorDefecto
 	}
 	return cfg, nil
 }
@@ -176,7 +172,7 @@ func (me *GestorBorde) relojSincronizado() bool {
 // RechazarNuevos, cuando el almacenamiento está lleno.
 func (me *GestorBorde) validarMedicion(path string, tiempo int64) error {
 	ahora := time.Now()
-	maximo := ahora.Add(me.local.tolerancia).UnixNano()
+	maximo := opciones.Sumar(ahora, me.local.tolerancia).UnixNano()
 	if tiempo < me.local.tiempoMinimo || tiempo > maximo {
 		me.estadoLocal.fueraDeRango.Add(1)
 		err := errorTiempoFueraDeRango(tiempo, me.local.tiempoMinimo, maximo)
@@ -317,9 +313,6 @@ func (me *GestorBorde) ejecutarMantenimiento() {
 // completen un bloque. Así un sensor detenido no deja puntos varados (47), y
 // uno lento que sigue midiendo completa los suyos (N27).
 func (me *GestorBorde) cerrarBloquesParciales() {
-	if me.local.cierreParcial < 0 {
-		return
-	}
 	ahora := time.Now().UnixNano()
 	me.coordinadores.Range(func(_, valor any) bool {
 		cs := valor.(*CoordinadorSerie)

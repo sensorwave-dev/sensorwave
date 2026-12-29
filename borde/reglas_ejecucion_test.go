@@ -273,18 +273,18 @@ func TestEjecucion_PlazoEsperandoDestino(t *testing.T) {
 	assert.Equal(t, []string{"valvula encender", "valvula apagar"}, act.recibidas())
 }
 
-func TestEjecucion_PlazoPorDefectoYSinLimite(t *testing.T) {
+func TestEjecucion_PlazoPorDefectoYMuyLargo(t *testing.T) {
 	g, _ := nodoConActuador(t, Opciones{})
 	assert.Equal(t, 30*time.Second, g.motorReglas.plazo)
 
-	g, act := nodoConActuador(t, Opciones{PlazoAccion: -1})
+	g, act := nodoConActuador(t, Opciones{PlazoAccion: 24 * time.Hour})
 	seguir := make(chan struct{})
 	act.poner(func() { act.bloqueo["valvula"] = seguir })
 	require.NoError(t, g.AgregarRegla(reglaZona("riego", OperadorMenor, 40, orden("valvula", "encender"))))
 	require.NoError(t, g.Insertar(humedadNorte, time.Now().UnixNano(), 35.0))
 	<-act.entro
 	time.Sleep(20 * time.Millisecond)
-	assert.Equal(t, 1, g.ObtenerEstadoMotorReglas().AccionesEnCurso, "negativo: espera sin límite")
+	assert.Equal(t, 1, g.ObtenerEstadoMotorReglas().AccionesEnCurso, "espera mientras no venza el plazo")
 	close(seguir)
 	esperarReglas(t, g)
 	assert.Equal(t, int64(0), g.ObtenerEstadoMotorReglas().AccionesFallidas)

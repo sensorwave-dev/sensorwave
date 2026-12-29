@@ -108,11 +108,6 @@ func TestSincronizacion_CerrarFuerzaLoPendiente(t *testing.T) {
 	assert.EqualValues(t, 1, db.sincrosAlCerrar.Load(), "antes de cerrar la base")
 }
 
-func TestSincronizacion_NegativoEsError(t *testing.T) {
-	_, err := Crear(Opciones{NombreDB: t.TempDir(), Direccion: "127.0.0.1", IntervaloSincronizacion: -1})
-	require.ErrorContains(t, err, "IntervaloSincronizacion no puede ser negativo")
-}
-
 // Inserciones, compactación, sincronización y cierre a la vez, con cada motor
 // y la API pública: al reabrir están todos los puntos.
 func TestSincronizacion_SimultaneoYReabrir(t *testing.T) {

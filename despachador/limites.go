@@ -39,19 +39,6 @@ func (e errorTamaño) Error() string { return e.mensaje }
 
 func (e errorTamaño) Is(objetivo error) bool { return objetivo == ErrConsultaDemasiadoGrande }
 
-// valorOpcion aplica la convención de las opciones: 0 usa el valor por defecto
-// y un negativo significa sin límite, que se representa con 0.
-func valorOpcion(valor, porDefecto int) int {
-	switch {
-	case valor == 0:
-		return porDefecto
-	case valor < 0:
-		return 0
-	default:
-		return valor
-	}
-}
-
 // nuevosLugares crea un semáforo de n lugares; nil (n = 0) no limita.
 func nuevosLugares(n int) chan struct{} {
 	if n <= 0 {
@@ -103,7 +90,7 @@ type consultaKey struct{}
 type consulta struct {
 	cancelar  context.CancelCauseFunc
 	lugares   chan struct{}
-	maxPuntos int64 // 0 = sin límite
+	maxPuntos int64 // 0 = sin límite, solo en tests
 	puntos    atomic.Int64
 }
 

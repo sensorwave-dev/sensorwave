@@ -138,7 +138,7 @@ func TestAlmacenLocal_RetencionEfectivaN19(t *testing.T) {
 }
 
 // Los puntos que esperan más que CierreBloqueParcial se compactan en un bloque
-// parcial, que sube al vencer. Con un valor negativo, no se cierran.
+// parcial, que sube al vencer. Con un plazo muy largo, no se cierran.
 func TestAlmacenLocal_BloqueParcial(t *testing.T) {
 	t.Run("se cierra y sube", func(t *testing.T) {
 		g := nodoLocal(t, Opciones{CierreBloqueParcial: 2 * time.Second})
@@ -169,8 +169,8 @@ func TestAlmacenLocal_BloqueParcial(t *testing.T) {
 		require.NoError(t, g.migrarPorTiempoAlmacenamiento())
 		assert.Equal(t, 1, nube.subidas(g.nodoID+"/"))
 	})
-	t.Run("desactivado", func(t *testing.T) {
-		g := nodoLocal(t, Opciones{CierreBloqueParcial: -1})
+	t.Run("plazo muy largo", func(t *testing.T) {
+		g := nodoLocal(t, Opciones{CierreBloqueParcial: 365 * 24 * time.Hour})
 		require.NoError(t, g.CrearSerie(serieReal("inv/co2")))
 		require.NoError(t, g.Insertar("inv/co2", time.Now().UnixNano(), 400.0))
 		time.Sleep(20 * time.Millisecond)
@@ -337,8 +337,6 @@ func TestAlmacenLocal_OpcionesDeFechas(t *testing.T) {
 
 	malas := []Opciones{
 		{TiempoMinimoValido: time.Date(1969, 1, 1, 0, 0, 0, 0, time.UTC)},
-		{ToleranciaFuturo: -time.Second},
-		{LimiteAlmacenLocal: -1},
 		{AlLlenarse: PoliticaLlenado(7)},
 	}
 	for _, opts := range malas {

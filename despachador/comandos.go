@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sensorwave-dev/sensorwave/internal/opciones"
 	"github.com/sensorwave-dev/sensorwave/tipos"
 )
 
@@ -144,7 +145,7 @@ func (m *GestorDespachador) ejecutarComandoEnNodo(ctx context.Context, nodoID st
 	solicitud := tipos.SolicitudControlComando{
 		IDNodo:        nodoID,
 		Operacion:     operacion,
-		VenceUnixNano: time.Now().Add(plazo).UnixNano(),
+		VenceUnixNano: opciones.Sumar(time.Now(), plazo).UnixNano(),
 		Argumentos:    args,
 	}
 	respuesta, err := ejecutor.EjecutarComando(ctx, solicitud)

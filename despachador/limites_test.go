@@ -451,29 +451,6 @@ func TestTamaño_Intervalos(t *testing.T) {
 	assert.Zero(t, almacen.lecturas.Load(), "se rechaza antes de leer")
 }
 
-func TestOpciones_ConvencionDeLimites(t *testing.T) {
-	crear := func(puntos, descargas int) *GestorDespachador {
-		m, err := crearConOpciones(opcionesInternas{
-			Opciones:  Opciones{ConfigS3: tipos.ConfiguracionS3{Bucket: "prueba"}, MaxPuntosConsulta: puntos, MaxDescargas: descargas},
-			clienteS3: &s3Memoria{}, clienteBorde: &mockClienteBorde{},
-		})
-		require.NoError(t, err)
-		t.Cleanup(func() { m.Cerrar() })
-		return m
-	}
-	m := crear(0, 0)
-	assert.Equal(t, maxPuntosConsultaPorDefecto, m.maxPuntos)
-	assert.Equal(t, maxDescargasPorDefecto, cap(m.lugares))
-	m = crear(1234, 5)
-	assert.Equal(t, 1234, m.maxPuntos)
-	assert.Equal(t, 5, cap(m.lugares))
-	m = crear(-1, -1)
-	assert.Zero(t, m.maxPuntos, "sin límite")
-	assert.Nil(t, m.lugares, "sin límite")
-	_ = m.Cerrar()
-	assert.Error(t, m.contextoGestor().Err(), "Cerrar corta la carga del catálogo")
-}
-
 func TestSerializacion_SeriesIncompletasSeOmiteSiNoHay(t *testing.T) {
 	datos, err := json.Marshal(ConsultaRangoResponse{})
 	require.NoError(t, err)

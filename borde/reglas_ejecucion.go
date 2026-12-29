@@ -624,12 +624,9 @@ func (mr *MotorReglas) correrAccion(ej *ejecucion, i int) error {
 	mr.mu.RLock()
 	plazo := mr.plazo
 	mr.mu.RUnlock()
-	var vence <-chan time.Time // nil: sin límite
-	if plazo > 0 {
-		reloj := time.NewTimer(plazo)
-		defer reloj.Stop()
-		vence = reloj.C
-	}
+	reloj := time.NewTimer(plazo)
+	defer reloj.Stop()
+	vence := reloj.C
 
 	if anterior := ej.llamadas[i]; anterior != nil {
 		select {

@@ -17,6 +17,7 @@ import (
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/sensorwave-dev/sensorwave/compresor"
 	"github.com/sensorwave-dev/sensorwave/internal/agregacion"
+	"github.com/sensorwave-dev/sensorwave/internal/opciones"
 	"github.com/sensorwave-dev/sensorwave/tipos"
 )
 
@@ -30,8 +31,8 @@ type GestorDespachador struct {
 	timeoutBorde time.Duration
 	cierre       sync.Once
 
-	maxPuntos int             // Máximo de puntos por consulta; 0 = sin límite
-	lugares   chan struct{}   // Operaciones de consulta contra S3 a la vez; nil = sin límite
+	maxPuntos int             // Máximo de puntos por consulta; 0 = sin límite, solo en tests
+	lugares   chan struct{}   // Operaciones de consulta contra S3 a la vez; nil = sin límite, solo en tests
 	contexto  context.Context // Se cancela al cerrar
 	cancelar  context.CancelFunc
 
@@ -61,32 +62,39 @@ func (m *GestorDespachador) contextoGestor() context.Context {
 	return m.contexto
 }
 
-// timeoutBordeEfectivo retorna el timeout configurado o 5s por defecto. Es lo
+// timeoutBordePorDefecto es el TimeoutBorde sin especificar.
+const timeoutBordePorDefecto = 5 * time.Second
+
+// timeoutBordeEfectivo retorna el timeout configurado o el por defecto. Es lo
 // máximo sin novedades de un nodo: mientras mande partes, la consulta sigue.
 func (m *GestorDespachador) timeoutBordeEfectivo() time.Duration {
 	if m.timeoutBorde > 0 {
 		return m.timeoutBorde
 	}
-	return 5 * time.Second
+	return timeoutBordePorDefecto
 }
 
 // Opciones configura la creación de un GestorDespachador.
 // El despachador SIEMPRE requiere S3 para coordinar nodos.
+//
+// Toda opción numérica sigue una regla: sin especificar (cero) usa su valor por
+// defecto, y un negativo es un error al crear. Quien no quiera un límite escribe
+// un valor grande.
 type Opciones struct {
 	ConfigS3     tipos.ConfiguracionS3 // Siempre requerido
 	BrokerMQTT   string                // Broker MQTT para federación con bordes (ej: tcp://broker:1883)
-	TimeoutBorde time.Duration         // Máximo sin recibir nada de un nodo en una consulta (0 = default 5s)
+	TimeoutBorde time.Duration         // Máximo sin recibir nada de un nodo en una consulta (por defecto, 5 s)
 
 	// MaxPuntosConsulta es el máximo de puntos que una consulta global puede
 	// leer, sumando todas sus series, S3 y los nodos. También cuenta para las
 	// agregaciones, salvo los puntos que un nodo agrega por su cuenta. Al
-	// superarlo, la consulta falla con ErrConsultaDemasiadoGrande. Cero usa 250.000; un
-	// valor negativo lo desactiva. Es por consulta: varias a la vez suman.
+	// superarlo, la consulta falla con ErrConsultaDemasiadoGrande. Por defecto,
+	// 250.000. Es por consulta: varias a la vez suman.
 	MaxPuntosConsulta int
 
 	// MaxDescargas es el máximo de operaciones de consulta contra S3
 	// (listados y descargas de bloques) a la vez en este despachador. Cada
-	// consulta usa como mucho 16. Cero usa 64; un valor negativo lo desactiva.
+	// consulta usa como mucho 16. Por defecto, 64.
 	MaxDescargas int
 }
 
@@ -119,13 +127,25 @@ func Crear(opts Opciones) (*GestorDespachador, error) {
 func crearConOpciones(opts opcionesInternas) (*GestorDespachador, error) {
 	cfg := opts.ConfigS3
 
+	maxPuntos, err := opciones.Valor("MaxPuntosConsulta", opts.MaxPuntosConsulta, maxPuntosConsultaPorDefecto)
+	if err != nil {
+		return nil, err
+	}
+	maxDescargas, err := opciones.Valor("MaxDescargas", opts.MaxDescargas, maxDescargasPorDefecto)
+	if err != nil {
+		return nil, err
+	}
+	timeoutBorde, err := opciones.Valor("TimeoutBorde", opts.TimeoutBorde, timeoutBordePorDefecto)
+	if err != nil {
+		return nil, err
+	}
+
 	// Usar cliente S3 inyectado o crear uno nuevo
 	var s3Client tipos.ClienteS3
 	if opts.clienteS3 != nil {
 		s3Client = opts.clienteS3
 	} else {
 		// Crear cliente S3 usando la función centralizada
-		var err error
 		s3Client, err = tipos.CrearClienteS3(cfg)
 		if err != nil {
 			return nil, err
@@ -134,7 +154,7 @@ func crearConOpciones(opts opcionesInternas) (*GestorDespachador, error) {
 
 	// Verificar que el bucket existe, si no, intentar crearlo
 	ctx := context.TODO()
-	_, err := s3Client.HeadBucket(ctx, &s3.HeadBucketInput{
+	_, err = s3Client.HeadBucket(ctx, &s3.HeadBucketInput{
 		Bucket: aws.String(cfg.Bucket),
 	})
 	if err != nil && !tipos.BucketNoExiste(err) {
@@ -156,7 +176,6 @@ func crearConOpciones(opts opcionesInternas) (*GestorDespachador, error) {
 	if opts.clienteBorde != nil {
 		bordeClient = opts.clienteBorde
 	} else if opts.BrokerMQTT != "" {
-		var err error
 		bordeClient, err = nuevoClienteBordeMQTT(opts.BrokerMQTT)
 		if err != nil {
 			return nil, fmt.Errorf("error creando cliente borde MQTT: %w", err)
@@ -170,14 +189,14 @@ func crearConOpciones(opts opcionesInternas) (*GestorDespachador, error) {
 	gestor := &GestorDespachador{
 		contexto:     contexto,
 		cancelar:     cancelar,
-		maxPuntos:    valorOpcion(opts.MaxPuntosConsulta, maxPuntosConsultaPorDefecto),
-		lugares:      nuevosLugares(valorOpcion(opts.MaxDescargas, maxDescargasPorDefecto)),
+		maxPuntos:    maxPuntos,
+		lugares:      nuevosLugares(maxDescargas),
 		s3:           s3Client,
 		config:       cfg,
 		nodos:        make(map[string]*tipos.Nodo),
 		finalizado:   make(chan struct{}),
 		clienteBorde: bordeClient,
-		timeoutBorde: opts.TimeoutBorde,
+		timeoutBorde: timeoutBorde,
 	}
 
 	// Cargar nodos iniciales desde S3

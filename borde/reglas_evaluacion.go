@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sensorwave-dev/sensorwave/internal/opciones"
 	"github.com/sensorwave-dev/sensorwave/tipos"
 )
 
@@ -76,7 +77,7 @@ type lecturaSerie struct {
 func (mr *MotorReglas) ventana(condicion *Condicion, instante time.Time) (inicio, fin time.Time) {
 	fin = instante
 	if mr.gestor != nil {
-		fin = fin.Add(mr.gestor.local.tolerancia)
+		fin = opciones.Sumar(fin, mr.gestor.local.tolerancia)
 	}
 	return instante.Add(-condicion.VentanaT), fin
 }

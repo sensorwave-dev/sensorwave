@@ -210,7 +210,7 @@ func (me *GestorBorde) iniciarCicloS3() {
 		defer me.fondo.Done()
 		me.ejecutarCicloS3()
 
-		ticker := time.NewTicker(me.intervaloS3)
+		ticker := time.NewTicker(me.local.intervaloS3)
 		defer ticker.Stop()
 
 		for {
@@ -230,7 +230,7 @@ func (me *GestorBorde) iniciarCicloS3() {
 		}
 	}()
 
-	log.Printf("Ciclo de S3 iniciado (intervalo: %v)", me.intervaloS3)
+	log.Printf("Ciclo de S3 iniciado (intervalo: %v)", me.local.intervaloS3)
 }
 
 // EjecutarCicloS3 corre una vuelta del ciclo: registro del nodo, borrados
