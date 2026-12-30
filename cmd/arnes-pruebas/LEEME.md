@@ -54,3 +54,6 @@ verifica que sigue suscripta. Si mientras tanto se reinicia el arnés (con
 `-maxage 3s`), la observación se recupera por el re-registro.
 Desde QEMU, el host es 10.0.2.2. En una placa con Ethernet, pasar
 `-DSW_ARNES_HOST=<ip de la PC>`.
+
+Con el mismo arnés, `test_callbacks/ejecutar_qemu.sh` prueba el uso del cliente
+desde sus callbacks (un caso por arranque del emulador).

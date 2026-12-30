@@ -1,6 +1,10 @@
 package middleware
 
-// Tipo de callback
+// CallbackFunc recibe cada mensaje de una suscripción.
+//
+// Desde el callback se puede usar el cliente: publicar (también con QoS 1),
+// suscribir, desuscribir y desconectar. Un callback lento demora los mensajes
+// siguientes: un riego de varios minutos va en una gorutina aparte.
 type CallbackFunc func(topico string, payload []byte)
 
 // Cliente es la interfaz común para todos los clientes de protocolo.

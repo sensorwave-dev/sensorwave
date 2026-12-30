@@ -134,3 +134,27 @@ func TestMQTT_NoEntregaDespuesDeCortar(t *testing.T) {
 		})
 	}
 }
+
+// Un callback puede desconectar, y no recibe nada después.
+func TestMQTT_DesconectarDesdeElCallback(t *testing.T) {
+	b := nuevoBroker(t)
+	c, pub := conectar(t, b), conectar(t, b)
+	listo := make(chan struct{}, 10)
+	if err := c.Suscribir("d", func(string, []byte) {
+		c.Desconectar()
+		listo <- struct{}{}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	publicar(t, pub, "d", 5)
+	select {
+	case <-listo:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Desconectar no volvió")
+	}
+	select {
+	case <-listo:
+		t.Fatal("recibió después de desconectar")
+	case <-time.After(300 * time.Millisecond):
+	}
+}
