@@ -90,6 +90,32 @@ func CoincideFiltro(topico, filtro string) bool {
 	return len(partesTopico) == len(partesFiltro)
 }
 
+// FiltroContenido indica si todo lo que alcanza el filtro pedido también lo
+// alcanza el filtro permitido. Con "inv1/+/estado" permitido, se puede pedir
+// "inv1/valvula1/estado", pero no "inv1/#". Los dos deben ser válidos. Un tópico
+// sin comodines está contenido si coincide.
+func FiltroContenido(pedido, permitido string) bool {
+	if pedido == "" || permitido == "" {
+		return false
+	}
+	p, q := strings.Split(permitido, "/"), strings.Split(pedido, "/")
+	if (p[0] == "+" || p[0] == "#") && EsNombreReservado(pedido) {
+		return false
+	}
+	for i, nivel := range p {
+		if nivel == "#" {
+			return i == len(p)-1
+		}
+		if i >= len(q) || q[i] == "#" {
+			return false
+		}
+		if nivel != "+" && nivel != q[i] {
+			return false
+		}
+	}
+	return len(p) == len(q)
+}
+
 // NormalizarYValidarTopico canoniza el topico y valida su formato.
 //   - Quita espacios, slash inicial/final y colapsa multiples slashes.
 //   - Si permitirWildcards es false, no admite + ni #.

@@ -354,6 +354,9 @@ func filtrarContextoPublico(contexto map[string]interface{}) map[string]interfac
 //
 // Retorna el cliente para que el llamador pueda hacer defer cliente.Desconectar()
 //
+// Si el servidor tiene seguridad (servidor.Config.Dispositivos), se agrega
+// middleware.ConSeguridad al final. Igual en los de HTTP y CoAP.
+//
 // Ejemplo:
 //
 //	cliente, err := borde.RegistrarEjecutorMQTT(motor, "publicar_mqtt", "localhost", "1883")
@@ -361,12 +364,12 @@ func filtrarContextoPublico(contexto map[string]interface{}) map[string]interfac
 //	    log.Fatal(err)
 //	}
 //	defer cliente.Desconectar()
-func RegistrarEjecutorMQTT(motor *MotorReglas, nombre, direccion, puerto string) (middleware.Cliente, error) {
+func RegistrarEjecutorMQTT(motor *MotorReglas, nombre, direccion, puerto string, opciones ...middleware.ConectarOpcion) (middleware.Cliente, error) {
 	if motor == nil {
 		return nil, fmt.Errorf("motor de reglas no puede ser nil")
 	}
 
-	cliente, err := cliente_mqtt.Conectar(direccion, puerto)
+	cliente, err := cliente_mqtt.Conectar(direccion, puerto, opciones...)
 	if err != nil {
 		return nil, fmt.Errorf("no se pudo conectar a MQTT en %s:%s: %w", direccion, puerto, err)
 	}
@@ -385,12 +388,12 @@ func RegistrarEjecutorMQTT(motor *MotorReglas, nombre, direccion, puerto string)
 // en el motor de reglas.
 //
 // Retorna el cliente para que el llamador pueda hacer defer cliente.Desconectar()
-func RegistrarEjecutorHTTP(motor *MotorReglas, nombre, direccion, puerto string) (middleware.Cliente, error) {
+func RegistrarEjecutorHTTP(motor *MotorReglas, nombre, direccion, puerto string, opciones ...middleware.ConectarOpcion) (middleware.Cliente, error) {
 	if motor == nil {
 		return nil, fmt.Errorf("motor de reglas no puede ser nil")
 	}
 
-	cliente, err := clientehttp.Conectar(direccion, puerto)
+	cliente, err := clientehttp.Conectar(direccion, puerto, opciones...)
 	if err != nil {
 		return nil, fmt.Errorf("no se pudo crear cliente HTTP para %s:%s: %w", direccion, puerto, err)
 	}
@@ -409,12 +412,12 @@ func RegistrarEjecutorHTTP(motor *MotorReglas, nombre, direccion, puerto string)
 // en el motor de reglas.
 //
 // Retorna el cliente para que el llamador pueda hacer defer cliente.Desconectar()
-func RegistrarEjecutorCoAP(motor *MotorReglas, nombre, direccion, puerto string) (middleware.Cliente, error) {
+func RegistrarEjecutorCoAP(motor *MotorReglas, nombre, direccion, puerto string, opciones ...middleware.ConectarOpcion) (middleware.Cliente, error) {
 	if motor == nil {
 		return nil, fmt.Errorf("motor de reglas no puede ser nil")
 	}
 
-	cliente, err := cliente_coap.Conectar(direccion, puerto)
+	cliente, err := cliente_coap.Conectar(direccion, puerto, opciones...)
 	if err != nil {
 		return nil, fmt.Errorf("no se pudo conectar a CoAP en %s:%s: %w", direccion, puerto, err)
 	}

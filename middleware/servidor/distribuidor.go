@@ -3,6 +3,8 @@ package servidor
 import (
 	"encoding/json"
 
+	"github.com/plgd-dev/go-coap/v3/message"
+	"github.com/plgd-dev/go-coap/v3/mux"
 	"github.com/sensorwave-dev/sensorwave/middleware"
 )
 
@@ -59,12 +61,41 @@ func (s *Servidor) enviarCoAP(LOG string, payload Mensaje) {
 		if !coincidePatron(publicacion, patron) {
 			continue
 		}
+		if s.acceso != nil {
+			s.encolarCifrado(LOG, lista, payload, tipo)
+			continue
+		}
 		s.representaciones[patron] = rep
 		for _, o := range lista {
 			o.encolar(envioCoAP{rep: rep, tipo: tipo})
 		}
 	}
 	s.muCoAP.Unlock()
+}
+
+// encolarCifrado encola un mensaje para los observadores de un filtro, cifrado
+// para cada uno. Dos observaciones de la misma conexión reciben los mismos
+// bytes (pasa un momento, al volver a registrarse), para que el resto de un
+// mensaje grande, que se pide por conexión, corresponda a cualquiera de las dos.
+// Se llama con muCoAP tomado.
+func (s *Servidor) encolarCifrado(LOG string, lista []*observador, m Mensaje, tipo message.Type) {
+	listos := make(map[mux.Conn]representacion, len(lista))
+	for _, o := range lista {
+		rep, ok := listos[o.conexion]
+		if !ok {
+			cifrado, err := s.cifrarPara(o.dispositivo, m)
+			if err == nil {
+				rep, err = nuevaRepresentacion(cifrado)
+			}
+			if err != nil {
+				s.logf(LOG, "Error - No se pudo cifrar el mensaje para %v: %v", o.conexion.RemoteAddr(), err)
+				continue
+			}
+			listos[o.conexion] = rep
+		}
+		o.rep = rep
+		o.encolar(envioCoAP{rep: rep, tipo: tipo})
+	}
 }
 
 func (s *Servidor) enviarHTTP(LOG string, payload Mensaje) {

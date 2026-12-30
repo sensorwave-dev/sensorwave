@@ -19,6 +19,8 @@ import (
 	"github.com/sensorwave-dev/sensorwave/middleware/internal/errores"
 	"github.com/sensorwave-dev/sensorwave/middleware/internal/mensaje"
 	"github.com/sensorwave-dev/sensorwave/middleware/internal/qos"
+	"github.com/sensorwave-dev/sensorwave/middleware/internal/seguridad"
+	"github.com/sensorwave-dev/sensorwave/middleware/internal/sesion"
 )
 
 type ClienteHTTP struct {
@@ -29,6 +31,7 @@ type ClienteHTTP struct {
 	// timeout para recibir las cabeceras.
 	clienteSSE *http.Client
 	mu         sync.Mutex
+	cerrado    bool // Desconectar ya se llamó
 
 	// clienteIDs guarda, por tópico, el ID que asignó el servidor a esa
 	// conexión SSE en el handshake (cada suscripción tiene el suyo; antes había
@@ -45,6 +48,8 @@ type ClienteHTTP struct {
 
 	// ackFallos cuenta los fallos de envío de ACK (no expuesto en la interfaz).
 	ackFallos atomic.Int64
+
+	sesion *sesion.Sesion // nil sin ConSeguridad
 
 	// Tiempos de reconexión, copiados de las variables del paquete al crear
 	// el cliente.
@@ -77,14 +82,20 @@ const (
 	handshakeTimeout = 10 * time.Second
 )
 
-// Conectar crea un nuevo cliente HTTP validando host y puerto.
-func Conectar(host string, puerto string) (*ClienteHTTP, error) {
+// Conectar crea un nuevo cliente HTTP validando host y puerto. Con
+// middleware.ConSeguridad, los mensajes viajan cifrados y sellados.
+func Conectar(host string, puerto string, opciones ...middleware.ConectarOpcion) (*ClienteHTTP, error) {
 	if host == "" || puerto == "" {
 		return nil, fmt.Errorf("%w: host y puerto no pueden estar vacíos", errores.ErrConexion)
+	}
+	segura, err := sesion.Abrir(opciones)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errores.ErrConexion, err)
 	}
 	transporteSSE := http.DefaultTransport.(*http.Transport).Clone()
 	transporteSSE.ResponseHeaderTimeout = handshakeTimeout
 	return &ClienteHTTP{
+		sesion:     segura,
 		baseURL:    "http://" + host + ":" + puerto,
 		cliente:    &http.Client{Timeout: TimeoutHTTP},
 		clienteSSE: &http.Client{Transport: transporteSSE},
@@ -104,7 +115,13 @@ func (c *ClienteHTTP) Publicar(topico string, payload interface{}, opciones ...m
 		return fmt.Errorf("%w: %v", errores.ErrPublicacion, err)
 	}
 
-	// Serializar el mensaje a JSON
+	mensaje, err = c.sesion.Proteger(mensaje)
+	if err != nil {
+		return fmt.Errorf("%w: %s: %v", errores.ErrPublicacion, topico, err)
+	}
+
+	// Serializar el mensaje a JSON. Los reintentos mandan los mismos bytes: el
+	// servidor reconoce el número y confirma sin distribuirlo otra vez.
 	mensajeBytes, err := json.Marshal(mensaje)
 	if err != nil {
 		return fmt.Errorf("%w: %v", errores.ErrPublicacion, err)
@@ -126,6 +143,9 @@ func (c *ClienteHTTP) Publicar(topico string, payload interface{}, opciones ...m
 					if json.Unmarshal(body, &ack) == nil && ack.MensajeID == mensaje.MensajeID {
 						return nil
 					}
+				}
+				if rechazado(resp.StatusCode) {
+					return fmt.Errorf("%w: %s: %s", errores.ErrPublicacion, topico, strings.TrimSpace(string(body)))
 				}
 			}
 			if reintentos >= qos.MaxRetransmisiones {
@@ -151,12 +171,37 @@ func (c *ClienteHTTP) Publicar(topico string, payload interface{}, opciones ...m
 	return nil
 }
 
+// rechazado indica que el servidor no autoriza el pedido: repetirlo no sirve.
+func rechazado(codigo int) bool {
+	return codigo == http.StatusUnauthorized || codigo == http.StatusForbidden
+}
+
+// autorizar agrega la credencial de un pedido sin mensaje.
+func (c *ClienteHTTP) autorizar(req *http.Request, tipo seguridad.Tipo, topico, id string) error {
+	if c.sesion == nil {
+		return nil
+	}
+	kid, credencial, err := c.sesion.Credencial(tipo, topico, id)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", middleware.EsquemaSeguridad+" "+kid+" "+credencial)
+	return nil
+}
+
 // abrirSSE abre la conexión SSE de un tópico y hace el handshake: el primer
 // mensaje del servidor trae el clienteID de esa conexión, que se guarda para
 // el tópico. Lo usan Suscribir y cada reconexión (antes, al reconectar, ese
 // primer mensaje llegaba al callback como un mensaje vacío, falencia 70).
 func (c *ClienteHTTP) abrirSSE(topico, urlSub string) (*http.Response, *bufio.Reader, error) {
-	resp, err := c.clienteSSE.Get(urlSub)
+	req, err := http.NewRequest(http.MethodGet, urlSub, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := c.autorizar(req, seguridad.TipoSuscribir, topico, ""); err != nil {
+		return nil, nil, err
+	}
+	resp, err := c.clienteSSE.Do(req)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -321,14 +366,14 @@ func (c *ClienteHTTP) procesarLinea(topico, linea string, callback middleware.Ca
 		return
 	}
 	datos := strings.TrimSpace(strings.TrimPrefix(linea, "data: "))
-	var msjDatos struct {
-		MensajeID string `json:"mensajeId,omitempty"`
-		QoS       int    `json:"qos"`
-		Topico    string `json:"topico"`
-		Payload   []byte `json:"payload"`
-	}
+	var msjDatos middleware.Mensaje
 	if json.Unmarshal([]byte(datos), &msjDatos) != nil || msjDatos.Topico == "" {
 		return
+	}
+	msjDatos, err := c.sesion.Abrir(msjDatos, topico)
+	if err != nil {
+		log.Printf("Mensaje descartado en %s: %v", topico, err)
+		return // sin ACK: si era legítimo, el servidor lo reenvía
 	}
 	if msjDatos.QoS == 1 && msjDatos.MensajeID != "" {
 		c.enviarAck(topico, msjDatos.MensajeID)
@@ -416,13 +461,17 @@ func (c *ClienteHTTP) Desuscribir(topico string) error {
 	if err != nil {
 		return fmt.Errorf("%w: %v", errores.ErrDesuscripcion, err)
 	}
+	if err := c.autorizar(req, seguridad.TipoDesuscribir, topico, clienteID); err != nil {
+		return fmt.Errorf("%w: %s: %v", errores.ErrDesuscripcion, topico, err)
+	}
 	resp, err := c.cliente.Do(req)
 	if err != nil {
 		return fmt.Errorf("%w: %s: %v", errores.ErrDesuscripcion, topico, err)
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
+	// 404: el servidor ya la quitó, al ver que se cortó la conexión SSE.
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound {
 		body, _ := io.ReadAll(resp.Body)
 		return fmt.Errorf("%w: %s: %s", errores.ErrDesuscripcion, topico, string(body))
 	}
@@ -437,7 +486,12 @@ func (c *ClienteHTTP) Desconectar() {
 		close(stop)
 		delete(c.stopChans, topico)
 	}
+	primera := !c.cerrado
+	c.cerrado = true
 	c.mu.Unlock()
+	if primera {
+		c.sesion.Cerrar()
+	}
 	if c.clienteSSE != nil {
 		if transporte, ok := c.clienteSSE.Transport.(*http.Transport); ok {
 			transporte.CloseIdleConnections()

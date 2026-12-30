@@ -12,7 +12,6 @@ import (
 	"time"
 
 	mochi "github.com/mochi-mqtt/server/v2"
-	"github.com/mochi-mqtt/server/v2/hooks/auth"
 	"github.com/plgd-dev/go-coap/v3/mux"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
 	udpServer "github.com/plgd-dev/go-coap/v3/udp/server"
@@ -57,6 +56,11 @@ type Servidor struct {
 	fin      chan struct{}
 	ctx      context.Context
 	cancelar context.CancelFunc
+
+	// acceso son los dispositivos autorizados (acceso.go); nil si no se
+	// configuraron. muAcceso ordena los cambios de la lista.
+	acceso   *acceso
+	muAcceso sync.Mutex
 
 	// Tareas en segundo plano (reenvíos, observadores, bucles de servicio):
 	// Cerrar espera que terminen.
@@ -132,6 +136,17 @@ type Config struct {
 	MQTT []Escucha
 	HTTP []Escucha
 	CoAP []Escucha
+
+	// Dispositivos son los que pueden conectarse, con su clave y sus permisos.
+	// Con esta lista se rechaza todo lo demás, en todos los puertos; vacía pero
+	// no nil, se rechaza a todos. Sin ella (nil) el servidor acepta a cualquiera
+	// y nada viaja cifrado. Se cambia en marcha con FijarDispositivos.
+	Dispositivos []Dispositivo
+	// ArchivoContadores guarda los números de los mensajes cifrados, para que un
+	// mensaje grabado no sirva después de un reinicio. Es obligatorio con
+	// Dispositivos. Conviene una ruta completa y configurable: si cambia, es
+	// como perder el archivo.
+	ArchivoContadores string
 
 	// InactividadCoAP es el tiempo sin recibir nada de un dispositivo CoAP
 	// tras el cual se cierra su conexión y se borran sus observaciones. Pasado
@@ -215,6 +230,12 @@ func (c Config) validar() (Config, error) {
 	); err != nil {
 		return c, err
 	}
+	if c.Dispositivos != nil && c.ArchivoContadores == "" {
+		return c, errors.New("config: falta ArchivoContadores, que es obligatorio con Dispositivos")
+	}
+	if c.Dispositivos == nil && c.ArchivoContadores != "" {
+		return c, errors.New("config: hay ArchivoContadores pero Dispositivos es nil; para rechazar a todos, use una lista vacía")
+	}
 	// Max-Age viaja en segundos enteros (RFC 7252 §5.10.5)
 	if c.MaxAgeCoAP < time.Second {
 		return c, fmt.Errorf("config: MaxAgeCoAP debe ser de al menos 1 s (%v)", c.MaxAgeCoAP)
@@ -247,20 +268,21 @@ func Nuevo(cfg Config) (*Servidor, error) {
 		representaciones:    make(map[string]representacion),
 		conexionesVigiladas: make(map[mux.Conn]struct{}),
 	}
+	if err := s.crearAcceso(); err != nil {
+		cancelar()
+		return nil, err
+	}
 	if len(cfg.MQTT) > 0 {
 		// El broker se crea acá (no en Iniciar): el reenvío a MQTT nunca lo
 		// encuentra sin crear.
 		s.broker = mochi.New(&mochi.Options{
 			InlineClient: true, // habilita Publish en proceso para el reenvío
 		})
-		// Por defecto mochi rechaza todas las conexiones; permitir todas.
-		if err := s.broker.AddHook(new(auth.AllowHook), nil); err != nil {
-			cancelar()
-			return nil, fmt.Errorf("MQTT: hook de autenticación: %w", err)
-		}
-		// Hook de SensorWave: reenvío a HTTP/CoAP y control del PUBACK.
+		// Hook de SensorWave: autenticación y permisos (mochi rechaza todo si
+		// ningún hook lo acepta), reenvío a HTTP/CoAP y control del PUBACK.
 		if err := s.broker.AddHook(&hookMQTT{s: s}, nil); err != nil {
 			cancelar()
+			_ = s.cerrarAcceso()
 			return nil, fmt.Errorf("MQTT: hook de publicación: %w", err)
 		}
 	}
@@ -424,7 +446,8 @@ func (s *Servidor) Cerrar(ctx context.Context) error {
 			}
 		}
 		s.tareas.Wait()
-		hecho <- err
+		// Al final: hasta acá se pueden enviar y recibir mensajes.
+		hecho <- errors.Join(err, s.cerrarAcceso())
 	}()
 	select {
 	case err := <-hecho:

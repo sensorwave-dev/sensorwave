@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/udp"
 	udpServer "github.com/plgd-dev/go-coap/v3/udp/server"
 	"github.com/sensorwave-dev/sensorwave/middleware"
+	"github.com/sensorwave-dev/sensorwave/middleware/internal/seguridad"
 )
 
 const LOG_COAP = "COAP"
@@ -112,9 +114,21 @@ func (s *Servidor) manejadorCoAP(w mux.ResponseWriter, r *mux.Message) {
 	switch {
 	// suscribirse
 	case metodo == codes.GET && err == nil && obs == 0:
-		s.manejarSuscripcionCoAP(w, r, normalizado)
+		d, err := s.autenticarCoAP(r, seguridad.TipoSuscribir, topico)
+		if err == nil && d != nil && !permitido(normalizado, d.Suscribe) {
+			err = errSinPermiso
+		}
+		if err != nil {
+			s.rechazarCoAP(w, "Suscripción", normalizado, err)
+			return
+		}
+		s.manejarSuscripcionCoAP(w, r, normalizado, d)
 	// desuscribirse
 	case metodo == codes.GET && err == nil && obs != 0:
+		if _, err := s.autenticarCoAP(r, seguridad.TipoDesuscribir, topico); err != nil {
+			s.rechazarCoAP(w, "Baja", normalizado, err)
+			return
+		}
 		s.eliminarSuscripcionCoAP(w, r, normalizado)
 	// leer la representación actual (bloques siguientes de una notificación)
 	case metodo == codes.GET:
@@ -139,6 +153,11 @@ func (s *Servidor) manejadorCoAP(w mux.ResponseWriter, r *mux.Message) {
 			_ = w.SetResponse(codes.BadRequest, message.TextPlain, bytes.NewReader([]byte("Falta el parámetro 'topico'")))
 			return
 		}
+		repetido, err := s.admitir(&mensaje)
+		if err != nil {
+			s.rechazarCoAP(w, "Publicación", normalizado, err)
+			return
+		}
 		mensajeTopico, err := middleware.NormalizarYValidarTopico(mensaje.Topico, false)
 		if err != nil {
 			_ = w.SetResponse(codes.BadRequest, message.TextPlain, bytes.NewReader([]byte("Topico invalido")))
@@ -157,6 +176,9 @@ func (s *Servidor) manejadorCoAP(w mux.ResponseWriter, r *mux.Message) {
 			return
 		}
 		mensaje.Topico = mensajeTopico
+		if repetido {
+			mensaje.Original = false // se confirma sin distribuirlo
+		}
 		s.manejarPublicacionCoAP(w, r, normalizado, mensaje)
 	default:
 		s.logf(LOG_COAP, "Error - Método no soportado: %v", metodo)
@@ -168,15 +190,20 @@ func (s *Servidor) manejadorCoAP(w mux.ResponseWriter, r *mux.Message) {
 }
 
 // manejarSuscripcionCoAP maneja las solicitudes GET con observe
-func (s *Servidor) manejarSuscripcionCoAP(w mux.ResponseWriter, r *mux.Message, topico string) {
+func (s *Servidor) manejarSuscripcionCoAP(w mux.ResponseWriter, r *mux.Message, topico string, d *autorizado) {
 
 	// agrego observadores
 	s.muCoAP.Lock()
-	o := s.agregarObservador(topico, w.Conn(), r.Token())
+	o := s.agregarObservador(topico, w.Conn(), r.Token(), d)
 	total := len(s.observadores[topico])
 	s.muCoAP.Unlock()
 	if o == nil {
 		_ = w.SetResponse(codes.ServiceUnavailable, message.TextPlain, bytes.NewReader([]byte("Servidor cerrándose")))
+		return
+	}
+	if d != nil && !s.acceso.vigente(d) {
+		s.quitarObservador(o) // lo quitaron mientras se suscribía
+		s.rechazarCoAP(w, "Suscripción", topico, errNoAutenticado)
 		return
 	}
 	s.logf(LOG_COAP, "Observador agregado - Tópico: %s, Total observadores: %d", topico, total)
@@ -226,6 +253,12 @@ func tipoCoAPPorQoS(qos int) message.Type {
 func (s *Servidor) manejarLecturaCoAP(w mux.ResponseWriter, filtro string) {
 	s.muCoAP.Lock()
 	rep, ok := s.representaciones[filtro]
+	if s.acceso != nil {
+		// Cada dispositivo pide el resto de su propia versión cifrada. No lleva
+		// credencial: el pedido lo arma el transporte, y lo que se devuelve solo
+		// lo puede abrir ese dispositivo.
+		rep, ok = s.representacionDe(filtro, w.Conn())
+	}
 	s.muCoAP.Unlock()
 	if !ok {
 		_ = w.SetResponse(codes.NotFound, message.TextPlain, bytes.NewReader([]byte("Sin representación para el tópico")))
@@ -302,7 +335,35 @@ func (s *Servidor) enviarRepresentacionCtx(ctx context.Context, cc mux.Conn, tok
 	return nil
 }
 
+// rechazarCoAP responde 4.01 si el pedido no está autenticado y 4.03 si no
+// tiene permiso.
+func (s *Servidor) rechazarCoAP(w mux.ResponseWriter, que, topico string, err error) {
+	s.logf(LOG_COAP, "Error - %s rechazada en %s (%v): %v", que, topico, w.Conn().RemoteAddr(), err)
+	codigo := codes.Unauthorized
+	if errors.Is(err, errSinPermiso) {
+		codigo = codes.Forbidden
+	}
+	_ = w.SetResponse(codigo, message.TextPlain, bytes.NewReader([]byte(err.Error())))
+}
+
+// autenticarCoAP verifica la credencial de la consulta: kid=...&sello=...
+func (s *Servidor) autenticarCoAP(r *mux.Message, tipo seguridad.Tipo, topico string) (*autorizado, error) {
+	kid, err := obtenerParametroCoAP(r, "kid")
+	if err != nil {
+		return nil, errNoAutenticado
+	}
+	credencial, err := obtenerParametroCoAP(r, "sello")
+	if err != nil {
+		return nil, errNoAutenticado
+	}
+	return s.autenticar(kid, credencial, seguridad.Cabecera{Tipo: tipo, Topico: topico})
+}
+
 func obtenerTopicoCoAP(r *mux.Message) (string, error) {
+	return obtenerParametroCoAP(r, "topico")
+}
+
+func obtenerParametroCoAP(r *mux.Message, nombre string) (string, error) {
 	queries, err := r.Options().Queries()
 	if err != nil {
 		return "", err
@@ -312,7 +373,7 @@ func obtenerTopicoCoAP(r *mux.Message) (string, error) {
 		if len(partes) == 0 {
 			continue
 		}
-		if partes[0] != "topico" {
+		if partes[0] != nombre {
 			continue
 		}
 		if len(partes) == 2 {

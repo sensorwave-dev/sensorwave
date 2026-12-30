@@ -39,14 +39,18 @@ type observador struct {
 	cola     chan envioCoAP
 	fin      chan struct{}
 	activo   bool // protegido por s.muCoAP
+
+	dispositivo *autorizado    // nil si el servidor no tiene seguridad
+	rep         representacion // con seguridad, lo último que se le cifró; protegido por s.muCoAP
 }
 
 // agregarObservador registra una observación. Un registro repetido con la
 // misma conexión y el mismo token (re-registro, RFC 7641 §3.3.1) no duplica.
 // Devuelve nil si el servidor se está cerrando. Se llama con muCoAP tomado.
-func (s *Servidor) agregarObservador(filtro string, conexion mux.Conn, token []byte) *observador {
+func (s *Servidor) agregarObservador(filtro string, conexion mux.Conn, token []byte, d *autorizado) *observador {
 	for _, o := range s.observadores[filtro] {
 		if o.conexion == conexion && bytes.Equal(o.token, token) {
+			o.dispositivo = d
 			return o
 		}
 	}
@@ -58,6 +62,8 @@ func (s *Servidor) agregarObservador(filtro string, conexion mux.Conn, token []b
 		cola:     make(chan envioCoAP, tamColaObservador),
 		fin:      make(chan struct{}),
 		activo:   true,
+
+		dispositivo: d,
 	}
 	if !s.lanzar(o.atender) {
 		return nil
@@ -168,6 +174,29 @@ func (o *observador) atender() {
 				}
 				s.quitarObservador(o)
 				return
+			}
+		}
+	}
+}
+
+// representacionDe devuelve lo último que se cifró para una conexión en un
+// filtro. Se llama con muCoAP tomado.
+func (s *Servidor) representacionDe(filtro string, conexion mux.Conn) (representacion, bool) {
+	for _, o := range s.observadores[filtro] {
+		if o.conexion == conexion && o.rep.cuerpo != nil {
+			return o.rep, true
+		}
+	}
+	return representacion{}, false
+}
+
+func (s *Servidor) desconectarCoAP(afuera map[*autorizado]bool) {
+	s.muCoAP.Lock()
+	defer s.muCoAP.Unlock()
+	for _, lista := range s.observadores {
+		for _, o := range append([]*observador(nil), lista...) {
+			if afuera[o.dispositivo] {
+				s.quitarObservadorLocked(o)
 			}
 		}
 	}

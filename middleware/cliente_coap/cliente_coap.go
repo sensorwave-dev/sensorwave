@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/message"
+	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/blockwise"
 	obs "github.com/plgd-dev/go-coap/v3/net/client"
@@ -21,6 +22,8 @@ import (
 	"github.com/sensorwave-dev/sensorwave/middleware"
 	"github.com/sensorwave-dev/sensorwave/middleware/internal/errores"
 	"github.com/sensorwave-dev/sensorwave/middleware/internal/mensaje"
+	"github.com/sensorwave-dev/sensorwave/middleware/internal/seguridad"
+	"github.com/sensorwave-dev/sensorwave/middleware/internal/sesion"
 )
 
 var ruta string = "/sensorwave"
@@ -69,14 +72,24 @@ type ClienteCoAP struct {
 	callbacks map[string]middleware.CallbackFunc
 	frescuras map[string]frescura
 	fin       chan struct{}
+
+	sesion *sesion.Sesion // nil sin ConSeguridad
 }
 
-// conectar cliente con backoff exponencial
-func Conectar(host string, puerto string) (*ClienteCoAP, error) {
+// Conectar se conecta al servidor, con hasta cinco intentos. Con
+// middleware.ConSeguridad, los mensajes viajan cifrados y sellados; una clave
+// equivocada se nota recién al publicar o suscribir, porque CoAP no tiene un
+// paso de conexión.
+func Conectar(host string, puerto string, opciones ...middleware.ConectarOpcion) (*ClienteCoAP, error) {
 	servidor := host + ":" + puerto
+	segura, err := sesion.Abrir(opciones)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errores.ErrConexion, err)
+	}
 
 	c := &ClienteCoAP{
 		direccion:     servidor,
+		sesion:        segura,
 		observaciones: make(map[string]obs.Observation),
 		callbacks:     make(map[string]middleware.CallbackFunc),
 		frescuras:     make(map[string]frescura),
@@ -116,6 +129,7 @@ func Conectar(host string, puerto string) (*ClienteCoAP, error) {
 		}
 	}
 
+	segura.Cerrar()
 	return nil, fmt.Errorf("%w: no se pudo conectar al servidor CoAP después de %d intentos: %v",
 		errores.ErrConexion, maxIntentosReconexion, ultimoErr)
 }
@@ -129,6 +143,7 @@ func (c *ClienteCoAP) Desconectar() {
 	case <-c.fin:
 	default:
 		close(c.fin)
+		c.sesion.Cerrar()
 	}
 	c.cliente.Close()
 	c.observaciones = make(map[string]obs.Observation)
@@ -141,6 +156,11 @@ func (c *ClienteCoAP) Publicar(topico string, payload interface{}, opciones ...m
 	mensaje, err := mensaje.Construir(topico, payload, opciones...)
 	if err != nil {
 		return fmt.Errorf("%w: %v", errores.ErrPublicacion, err)
+	}
+
+	mensaje, err = c.sesion.Proteger(mensaje)
+	if err != nil {
+		return fmt.Errorf("%w: %s: %v", errores.ErrPublicacion, topico, err)
 	}
 
 	// Serializar el mensaje a JSON
@@ -162,10 +182,39 @@ func (c *ClienteCoAP) Publicar(topico string, payload interface{}, opciones ...m
 	} else {
 		req.SetType(message.NonConfirmable)
 	}
-	if _, err := c.cliente.Do(req); err != nil {
+	resp, err := c.cliente.Do(req)
+	if err != nil {
 		return fmt.Errorf("%w: %s: %v", errores.ErrPublicacion, topico, err)
 	}
+	if codigo := resp.Code(); codigo == codes.Unauthorized || codigo == codes.Forbidden {
+		return fmt.Errorf("%w: %s: el servidor la rechazó (%v)", errores.ErrPublicacion, topico, codigo)
+	}
 	return nil
+}
+
+// opciones son las de un registro o una baja: el tópico y, con seguridad, una
+// credencial nueva.
+func (c *ClienteCoAP) opciones(tipo seguridad.Tipo, topico string) ([]message.Option, error) {
+	lista := []message.Option{opcionTopico(topico)}
+	if c.sesion == nil {
+		return lista, nil
+	}
+	kid, credencial, err := c.sesion.Credencial(tipo, topico, "")
+	if err != nil {
+		return nil, err
+	}
+	return append(lista,
+		message.Option{ID: message.URIQuery, Value: []byte("kid=" + kid)},
+		message.Option{ID: message.URIQuery, Value: []byte("sello=" + credencial)}), nil
+}
+
+// cancelar da de baja una observación.
+func (c *ClienteCoAP) cancelar(ctx context.Context, o obs.Observation, topico string) error {
+	opciones, err := c.opciones(seguridad.TipoDesuscribir, topico)
+	if err != nil {
+		return err
+	}
+	return o.Cancel(ctx, opciones...)
 }
 
 // opcionTopico es la query con el tópico, la misma del registro. go-coap no
@@ -181,7 +230,10 @@ func opcionTopico(topico string) message.Option {
 // (notificación o respuesta al registro) renueva su frescura con el Max-Age
 // que traiga.
 func (c *ClienteCoAP) observar(topico string, callback middleware.CallbackFunc) (obs.Observation, error) {
-	query := opcionTopico(topico)
+	opciones, err := c.opciones(seguridad.TipoSuscribir, topico)
+	if err != nil {
+		return nil, err
+	}
 	callbackInterno := func(msg *pool.Message) {
 		maxAge := maxAgeDefecto
 		if v, err := msg.Options().GetUint32(message.MaxAge); err == nil {
@@ -191,6 +243,7 @@ func (c *ClienteCoAP) observar(topico string, callback middleware.CallbackFunc) 
 		if _, ok := c.callbacks[topico]; ok {
 			c.frescuras[topico] = nuevaFrescura(maxAge)
 		}
+		actual := c.callbacks[topico]
 		c.mu.Unlock()
 
 		var mensaje middleware.Mensaje
@@ -206,9 +259,23 @@ func (c *ClienteCoAP) observar(topico string, callback middleware.CallbackFunc) 
 		if mensaje.Interno || mensaje.Topico == "" {
 			return
 		}
+		mensaje, err = c.sesion.Abrir(mensaje, topico)
+		if err != nil {
+			log.Printf("CoAP: mensaje descartado en %s: %v", topico, err)
+			return
+		}
+		if c.sesion != nil {
+			// Al volver a suscribirse conviven dos observaciones, y el mensaje
+			// se acepta por la primera que llegue: va al callback vigente.
+			if actual == nil {
+				return
+			}
+			actual(mensaje.Topico, mensaje.Payload)
+			return
+		}
 		callback(mensaje.Topico, mensaje.Payload)
 	}
-	return c.cliente.Observe(context.Background(), ruta, callbackInterno, query)
+	return c.cliente.Observe(context.Background(), ruta, callbackInterno, opciones...)
 }
 
 // suscribir a tópico
@@ -281,7 +348,7 @@ func (c *ClienteCoAP) reregistrar(topico string) {
 	if _, sigue := c.callbacks[topico]; !sigue {
 		c.mu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = nueva.Cancel(ctx, opcionTopico(topico))
+		_ = c.cancelar(ctx, nueva, topico)
 		cancel()
 		return
 	}
@@ -290,7 +357,7 @@ func (c *ClienteCoAP) reregistrar(topico string) {
 	c.mu.Unlock()
 	if vieja != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = vieja.Cancel(ctx, opcionTopico(topico))
+		_ = c.cancelar(ctx, vieja, topico)
 		cancel()
 	}
 }
@@ -311,7 +378,7 @@ func (c *ClienteCoAP) Desuscribir(topico string) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), TimeoutPublicar)
 	defer cancel()
-	if err := observation.Cancel(ctx, opcionTopico(topico)); err != nil {
+	if err := c.cancelar(ctx, observation, topico); err != nil {
 		return fmt.Errorf("%w: %s: %v", errores.ErrDesuscripcion, topico, err)
 	}
 	return nil

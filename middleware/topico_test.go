@@ -1,6 +1,9 @@
 package middleware
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestNormalizarYValidarTopico(t *testing.T) {
 	casos := []struct {
@@ -108,5 +111,52 @@ func TestEsNombreReservadoYControl(t *testing.T) {
 	}
 	if !TieneComodines("a/+/b") || !TieneComodines("a/#") || TieneComodines("a/b*") || TieneComodines("a/b+c") {
 		t.Fatal("TieneComodines incorrecto")
+	}
+}
+
+func TestFiltroContenido(t *testing.T) {
+	for _, c := range []struct {
+		pedido, permitido string
+		contenido         bool
+	}{
+		{"a/b", "a/b", true}, {"a/b", "a/+", true}, {"a/b", "a/#", true}, {"a", "a/#", true}, {"a/b", "#", true},
+		{"a/+", "a/+", true}, {"a/+", "a/#", true}, {"a/#", "a/#", true}, {"a/b/#", "a/#", true}, {"+/b", "+/+", true}, {"#", "#", true},
+		{"a/+", "a/b", false}, {"a/#", "a/+", false}, {"a/#", "a/b", false}, {"#", "a/#", false}, {"+/b", "a/#", false},
+		{"a/b/c", "a/+", false}, {"a", "a/+", false}, {"ab", "a/#", false}, {"a/b", "a", false}, {"a/#", "a", false},
+		{"$SYS/x", "#", false}, {"swctl/x", "#", false}, {"swctl/#", "+/#", false}, {"$share/g/a", "#", false},
+		{"", "#", false}, {"a", "", false},
+	} {
+		if r := FiltroContenido(c.pedido, c.permitido); r != c.contenido {
+			t.Errorf("FiltroContenido(%q, %q) = %v", c.pedido, c.permitido, r)
+		}
+	}
+	// Comparado con la definición, sobre todos los filtros y tópicos cortos.
+	niveles := []string{"a", "b", "+", "#"}
+	var filtros, topicos []string
+	var armar func(prefijo string, n int)
+	armar = func(prefijo string, n int) {
+		for _, l := range niveles {
+			f := strings.TrimPrefix(prefijo+"/"+l, "/")
+			filtros = append(filtros, f)
+			if !strings.ContainsAny(f, "+#") {
+				topicos = append(topicos, f)
+			}
+			if n > 1 && l != "#" {
+				armar(f, n-1)
+			}
+		}
+	}
+	armar("", 3)
+	for _, permitido := range filtros {
+		for _, pedido := range filtros {
+			if !FiltroContenido(pedido, permitido) {
+				continue
+			}
+			for _, topico := range topicos {
+				if CoincideFiltro(topico, pedido) && !CoincideFiltro(topico, permitido) {
+					t.Fatalf("%q entra en %q, pero alcanza a %q", pedido, permitido, topico)
+				}
+			}
+		}
 	}
 }

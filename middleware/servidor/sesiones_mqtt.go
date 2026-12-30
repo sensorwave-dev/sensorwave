@@ -33,6 +33,9 @@ type conexionMQTT struct {
 	// alTerminar, si no es nil, se llama antes de cerrar fin. Se asigna en
 	// OnSessionEstablish, que corre en la misma goroutine que la atiende.
 	alTerminar func()
+	// idPedido e idInterno son los números de la suscripción o baja en curso
+	// (OnPacketRead). Los usa solo la goroutine que atiende la conexión.
+	idPedido, idInterno uint16
 }
 
 // sesionMQTT es un cliente con su conexión.
@@ -103,4 +106,35 @@ func (h *hookMQTT) OnSessionEstablish(cl *mochi.Client, _ packets.Packet) {
 		cl.Stop(packets.ErrServerBusy)
 		<-anterior.conexion.fin
 	}
+}
+
+// OnPacketRead evita que mochi rechace una suscripción o ignore una baja (N38).
+// Los números de paquete del cliente y los del broker son independientes (MQTT
+// 3.1.1, §2.3.1), pero la v2.7.9 los compara entre sí: si el dispositivo se
+// suscribe con el 5 mientras no confirmó el mensaje 5 del broker, lo da por
+// repetido. Se le pasa otro número, y prepararRespuesta repone el del cliente.
+func (h *hookMQTT) OnPacketRead(cl *mochi.Client, pk packets.Packet) (packets.Packet, error) {
+	if pk.FixedHeader.Type != packets.Subscribe && pk.FixedHeader.Type != packets.Unsubscribe {
+		return pk, nil
+	}
+	conexion, ok := cl.Net.Conn.(*conexionMQTT)
+	if !ok || pk.PacketID == 0 {
+		return pk, nil
+	}
+	// El broker numera desde 1: los últimos son los que más tarda en usar.
+	for id := uint16(65535); id > 0; id-- {
+		if _, enUso := cl.State.Inflight.Get(id); !enUso {
+			conexion.idPedido, conexion.idInterno = pk.PacketID, id
+			pk.PacketID = id
+			break
+		}
+	}
+	return pk, nil
+}
+
+func prepararRespuesta(cl *mochi.Client, pk packets.Packet) packets.Packet {
+	if conexion, ok := cl.Net.Conn.(*conexionMQTT); ok && conexion.idInterno != 0 && pk.PacketID == conexion.idInterno {
+		pk.PacketID, conexion.idInterno = conexion.idPedido, 0
+	}
+	return pk
 }

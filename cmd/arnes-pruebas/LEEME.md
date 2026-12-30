@@ -28,9 +28,14 @@ API de control:
 Payload determinístico de n bytes: `p[i] = 'a' + (i*31 + n) % 26` (el mismo en
 Go, C y Python). Tópicos: `grandes/<cliente>/<tx|rx>/<n>/<qos>`.
 
+Con `-seguro`, el servidor exige seguridad (docs/formato-seguridad.md). El
+cliente a probar es el dispositivo `prueba`, con permiso en `grandes/#`, y su
+clave son los bytes 0 a 31. Solo para pruebas: esa clave es pública.
+
 ## Cliente Go
 
     go run ./cmd/arnes-pruebas -go
+    go run ./cmd/arnes-pruebas -go -seguro
 
 ## Cliente MicroPython (en la PC, con CPython)
 

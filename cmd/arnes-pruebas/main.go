@@ -14,6 +14,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -87,14 +88,40 @@ func main() {
 	conGo := flag.Bool("go", false, "ejecutar la matriz con el cliente CoAP de Go y salir")
 	inactividad := flag.Duration("inactividad", servidor.InactividadCoAPDefecto, "inactividad tras la que el servidor CoAP cierra una conexión")
 	maxAge := flag.Duration("maxage", servidor.MaxAgeCoAPDefecto, "Max-Age de las notificaciones CoAP")
+	seguro := flag.Bool("seguro", false, "exigir seguridad: el cliente a probar es el dispositivo \"prueba\" y su clave son los bytes 0 a 31")
 	flag.Parse()
 
+	var dispositivos []servidor.Dispositivo
+	var archivo, temporal string
+	var opRef, opCliente []middleware.ConectarOpcion
+	if *seguro {
+		dir, err := os.MkdirTemp("", "arnes-pruebas")
+		if err != nil {
+			log.Fatal(err)
+		}
+		temporal = dir
+		// Claves fijas a propósito: son solo para probar los clientes.
+		clavePrueba, claveRef := make([]byte, 32), make([]byte, 32)
+		for i := range clavePrueba {
+			clavePrueba[i], claveRef[i] = byte(i), byte(100+i)
+		}
+		archivo = filepath.Join(dir, "servidor")
+		dispositivos = []servidor.Dispositivo{
+			{ID: "prueba", Clave: clavePrueba, Publica: []string{"grandes/#"}, Suscribe: []string{"grandes/#"}},
+			{ID: "referencia", Clave: claveRef, Publica: []string{"#"}, Suscribe: []string{"#"}},
+		}
+		opRef = append(opRef, middleware.ConSeguridad("referencia", claveRef, filepath.Join(dir, "referencia")))
+		opCliente = append(opCliente, middleware.ConSeguridad("prueba", clavePrueba, filepath.Join(dir, "prueba")))
+	}
+
 	mw, err := servidor.Nuevo(servidor.Config{
-		MQTT:            []servidor.Escucha{{Direccion: ":" + *pMQTT}},
-		HTTP:            []servidor.Escucha{{Direccion: ":" + *pHTTP}},
-		CoAP:            []servidor.Escucha{{Direccion: ":" + *pCoAP}},
-		InactividadCoAP: *inactividad,
-		MaxAgeCoAP:      *maxAge,
+		Dispositivos:      dispositivos,
+		ArchivoContadores: archivo,
+		MQTT:              []servidor.Escucha{{Direccion: ":" + *pMQTT}},
+		HTTP:              []servidor.Escucha{{Direccion: ":" + *pHTTP}},
+		CoAP:              []servidor.Escucha{{Direccion: ":" + *pCoAP}},
+		InactividadCoAP:   *inactividad,
+		MaxAgeCoAP:        *maxAge,
 	})
 	if err != nil {
 		log.Fatalf("configuración del middleware: %v", err)
@@ -104,7 +131,7 @@ func main() {
 	}
 	defer mw.Cerrar(context.Background())
 
-	ref, err := cliente_mqtt.Conectar("127.0.0.1", *pMQTT)
+	ref, err := cliente_mqtt.Conectar("127.0.0.1", *pMQTT, opRef...)
 	if err != nil {
 		log.Fatalf("cliente MQTT de referencia: %v", err)
 	}
@@ -132,8 +159,11 @@ func main() {
 	fmt.Println("ARNES LISTO coap=" + *pCoAP + " control=" + *pCtl)
 
 	if *conGo {
-		codigo := matrizGo(*pCoAP, ref)
+		codigo := matrizGo(*pCoAP, ref, opCliente)
 		mw.Cerrar(context.Background()) // os.Exit no ejecuta los defer
+		if temporal != "" {
+			os.RemoveAll(temporal)
+		}
 		os.Exit(codigo)
 	}
 	select {}
@@ -143,8 +173,8 @@ func linea(cli, dir string, qos, n int, estado, detalle string) {
 	fmt.Printf("RESULTADO %-11s %-3s qos=%d n=%-6d %-6s %s\n", cli, dir, qos, n, estado, detalle)
 }
 
-func matrizGo(puerto string, ref *cliente_mqtt.ClienteMQTT) int {
-	c, err := cliente_coap.Conectar("127.0.0.1", puerto)
+func matrizGo(puerto string, ref *cliente_mqtt.ClienteMQTT, opciones []middleware.ConectarOpcion) int {
+	c, err := cliente_coap.Conectar("127.0.0.1", puerto, opciones...)
 	if err != nil {
 		fmt.Println("no conecta:", err)
 		return 1

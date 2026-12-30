@@ -36,4 +36,47 @@ type Mensaje struct {
 	Interno   bool   `json:"interno"`
 	QoS       int    `json:"qos,omitempty"`
 	MensajeID string `json:"mensajeId,omitempty"`
+	// KID es el dispositivo con cuya clave está cifrado Payload; vacío si no
+	// está cifrado. Lo completan los clientes y el servidor.
+	KID string `json:"kid,omitempty"`
+}
+
+// EsquemaSeguridad precede a la credencial en la clave de MQTT y en el
+// encabezado Authorization de HTTP.
+const EsquemaSeguridad = "SensorWave"
+
+// ConectarOpcion configura la conexión de un cliente.
+type ConectarOpcion func(*OpcionesConexion)
+
+// OpcionesConexion son las opciones reunidas por Conectar.
+type OpcionesConexion struct {
+	Seguridad *Seguridad // nil: sin seguridad
+}
+
+// Seguridad identifica a un dispositivo ante el servidor.
+type Seguridad struct {
+	ID                string
+	Clave             []byte
+	ArchivoContadores string
+}
+
+// ConSeguridad hace que el cliente cifre y selle todo lo que envía, y que
+// descarte lo que reciba sin el sello del servidor. El servidor tiene que tener
+// el mismo id y la misma clave en Config.Dispositivos.
+//
+// La clave son 32 bytes al azar, distintos para cada dispositivo. No sirve una
+// contraseña escrita a mano: se podría adivinar a partir de un mensaje grabado.
+//
+// archivoContadores guarda los números de los mensajes, para que no se repitan
+// después de un reinicio. Conviene una ruta completa y configurable: si cambia,
+// es como perder el archivo. Pueden compartirlo varias conexiones del mismo
+// programa, pero no dos programas a la vez.
+//
+// El tópico, quién habla y cuándo quedan a la vista, y las confirmaciones no se
+// protegen: para una orden crítica, espere que el dispositivo publique su
+// estado.
+func ConSeguridad(id string, clave []byte, archivoContadores string) ConectarOpcion {
+	return func(o *OpcionesConexion) {
+		o.Seguridad = &Seguridad{ID: id, Clave: clave, ArchivoContadores: archivoContadores}
+	}
 }

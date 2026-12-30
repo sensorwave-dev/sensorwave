@@ -2,16 +2,20 @@ package cliente_mqtt
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
 	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
+	"github.com/eclipse/paho.mqtt.golang/packets"
 	"github.com/google/uuid"
 	"github.com/sensorwave-dev/sensorwave/middleware"
 	"github.com/sensorwave-dev/sensorwave/middleware/internal/errores"
 	"github.com/sensorwave-dev/sensorwave/middleware/internal/mensaje"
+	"github.com/sensorwave-dev/sensorwave/middleware/internal/seguridad"
+	"github.com/sensorwave-dev/sensorwave/middleware/internal/sesion"
 )
 
 // Constantes de reconexión
@@ -56,6 +60,18 @@ type ClienteMQTT struct {
 	recibidos chan recibido
 	fin       chan struct{} // se cierra al desconectar
 	finOnce   sync.Once
+
+	sesion *sesion.Sesion // nil sin ConSeguridad
+	// ultimo es el último paquete abierto. paho entrega uno una vez por cada
+	// suscripción que coincide, seguidas, y el sello se acepta una sola vez.
+	// Solo lo usa entregar.
+	ultimo abierto
+}
+
+type abierto struct {
+	msg     mqtt.Message
+	mensaje middleware.Mensaje
+	err     error
 }
 
 // recibido es un mensaje que espera a su callback.
@@ -104,17 +120,35 @@ func (c *ClienteMQTT) entregarUno(r recibido) {
 	if callback == nil {
 		return // se desuscribió mientras el mensaje esperaba
 	}
-	var mensaje middleware.Mensaje
-	if err := json.Unmarshal(r.msg.Payload(), &mensaje); err != nil {
-		log.Printf("Error al procesar el cuerpo de la solicitud: %v", err)
+	if c.ultimo.msg != r.msg {
+		c.ultimo = abierto{msg: r.msg}
+		c.ultimo.mensaje, c.ultimo.err = c.abrir(r)
+	}
+	if c.ultimo.err != nil {
+		log.Printf("Mensaje descartado en %s: %v", r.msg.Topic(), c.ultimo.err)
 		return
 	}
-	callback(r.msg.Topic(), mensaje.Payload)
+	callback(r.msg.Topic(), c.ultimo.mensaje.Payload)
 }
 
-// conectar cliente con backoff exponencial
-func Conectar(host string, puerto string) (*ClienteMQTT, error) {
+func (c *ClienteMQTT) abrir(r recibido) (middleware.Mensaje, error) {
+	var mensaje middleware.Mensaje
+	if err := json.Unmarshal(r.msg.Payload(), &mensaje); err != nil {
+		return mensaje, fmt.Errorf("error al procesar el cuerpo: %w", err)
+	}
+	// El tópico del paquete no está sellado: se compara con el del mensaje.
+	return c.sesion.Abrir(mensaje, r.msg.Topic())
+}
+
+// Conectar se conecta al servidor, con hasta cinco intentos. Con
+// middleware.ConSeguridad, los mensajes viajan cifrados y sellados.
+func Conectar(host string, puerto string, opciones ...middleware.ConectarOpcion) (*ClienteMQTT, error) {
+	segura, err := sesion.Abrir(opciones)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errores.ErrConexion, err)
+	}
 	c := &ClienteMQTT{
+		sesion:        segura,
 		suscripciones: make(map[string]middleware.CallbackFunc),
 		recibidos:     make(chan recibido, maxRecibidos),
 		fin:           make(chan struct{}),
@@ -124,7 +158,19 @@ func Conectar(host string, puerto string) (*ClienteMQTT, error) {
 	servidor := "tcp://" + host + ":" + puerto
 	opts := mqtt.NewClientOptions()
 	opts.AddBroker(servidor)
-	opts.SetClientID("sensorwave_" + uuid.New().String())
+	clienteID := "sensorwave_" + uuid.New().String()
+	opts.SetClientID(clienteID)
+	if segura != nil {
+		// paho la pide en cada intento: la credencial sirve una sola vez.
+		opts.SetCredentialsProvider(func() (string, string) {
+			kid, credencial, err := segura.Credencial(seguridad.TipoConectar, "", clienteID)
+			if err != nil {
+				log.Printf("MQTT: no se pudo armar la credencial: %v", err)
+				return "", ""
+			}
+			return kid, middleware.EsquemaSeguridad + " " + credencial
+		})
+	}
 
 	// Reconexión automática con re-suscripción
 	opts.SetAutoReconnect(true)
@@ -150,8 +196,8 @@ func Conectar(host string, puerto string) (*ClienteMQTT, error) {
 		for _, filtro := range filtros {
 			token := client.Subscribe(filtro, 1, c.encolar(filtro))
 			go func(filtro string, token mqtt.Token) {
-				if token.WaitTimeout(TimeoutPublicar) && token.Error() != nil {
-					log.Printf("MQTT: no se pudo volver a suscribir a %s: %v", filtro, token.Error())
+				if err := errorSuscripcion(token); err != nil {
+					log.Printf("MQTT: no se pudo volver a suscribir a %s: %v", filtro, err)
 				}
 			}(filtro, token)
 		}
@@ -181,6 +227,9 @@ func Conectar(host string, puerto string) (*ClienteMQTT, error) {
 		}
 		log.Printf("Error al conectar al broker MQTT (intento %d/%d): %v",
 			intento, maxIntentosReconexion, ultimoErr)
+		if errors.Is(ultimoErr, packets.ErrorRefusedNotAuthorised) || errors.Is(ultimoErr, packets.ErrorRefusedBadUsernameOrPassword) {
+			break // con las mismas claves va a dar lo mismo
+		}
 		if intento < maxIntentosReconexion {
 			log.Printf("Reintentando en %v...", delay)
 			time.Sleep(delay)
@@ -190,16 +239,20 @@ func Conectar(host string, puerto string) (*ClienteMQTT, error) {
 
 	// Que no quede un intento que se conecte después, sin nadie que lo use.
 	c.cliente.Disconnect(0)
-	return nil, fmt.Errorf("%w: no se pudo conectar al broker MQTT después de %d intentos: %v",
-		errores.ErrConexion, maxIntentosReconexion, ultimoErr)
+	segura.Cerrar()
+	return nil, fmt.Errorf("%w: no se pudo conectar al broker MQTT: %v", errores.ErrConexion, ultimoErr)
 }
 
 // Desconectar cierra la conexión. Los mensajes que esperaban a su callback se
 // descartan; si hay uno en curso, no lo espera.
 func (c *ClienteMQTT) Desconectar() {
-	c.finOnce.Do(func() { close(c.fin) })
+	primera := false
+	c.finOnce.Do(func() { close(c.fin); primera = true })
 	// Desconectar el cliente
 	c.cliente.Disconnect(250)
+	if primera {
+		c.sesion.Cerrar()
+	}
 }
 
 // publicar
@@ -214,6 +267,11 @@ func (c *ClienteMQTT) Publicar(topico string, payload interface{}, opciones ...m
 	// volver: una orden de riego podía perderse en silencio o llegar tarde.
 	if !c.cliente.IsConnectionOpen() {
 		return fmt.Errorf("%w: %s: sin conexión con el broker", errores.ErrPublicacion, topico)
+	}
+
+	mensaje, err = c.sesion.Proteger(mensaje)
+	if err != nil {
+		return fmt.Errorf("%w: %s: %v", errores.ErrPublicacion, topico, err)
 	}
 
 	// Serializar el mensaje a JSON
@@ -263,12 +321,28 @@ func (c *ClienteMQTT) Suscribir(topico string, callback middleware.CallbackFunc)
 	c.mu.Unlock()
 
 	token := c.cliente.Subscribe(canon, 1, c.encolar(canon))
-	if !token.WaitTimeout(TimeoutPublicar) || token.Error() != nil {
+	if err := errorSuscripcion(token); err != nil {
 		// Revertir el registro si la suscripción falló
 		c.mu.Lock()
 		delete(c.suscripciones, canon)
 		c.mu.Unlock()
-		return fmt.Errorf("%w: %s: %v", errores.ErrSuscripcion, topico, errorToken(token, TimeoutPublicar))
+		return fmt.Errorf("%w: %s: %v", errores.ErrSuscripcion, topico, err)
+	}
+	return nil
+}
+
+// errorSuscripcion espera la respuesta a una suscripción. El broker puede
+// rechazarla ahí (código 0x80), y paho no lo informa como error (N37).
+func errorSuscripcion(token mqtt.Token) error {
+	if !token.WaitTimeout(TimeoutPublicar) || token.Error() != nil {
+		return errorToken(token, TimeoutPublicar)
+	}
+	if t, ok := token.(*mqtt.SubscribeToken); ok {
+		for _, codigo := range t.Result() { // un solo filtro por pedido
+			if codigo >= 0x80 {
+				return errors.New("el broker la rechazó")
+			}
+		}
 	}
 	return nil
 }

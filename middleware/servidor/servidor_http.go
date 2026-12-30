@@ -12,6 +12,7 @@ import (
 
 	"github.com/sensorwave-dev/sensorwave/middleware"
 	"github.com/sensorwave-dev/sensorwave/middleware/internal/qos"
+	"github.com/sensorwave-dev/sensorwave/middleware/internal/seguridad"
 )
 
 type Cliente struct {
@@ -19,6 +20,8 @@ type Cliente struct {
 	Canal   chan Mensaje
 	cerrado bool
 	mu      sync.Mutex
+
+	dispositivo *autorizado // nil si el servidor no tiene seguridad
 }
 
 // enviar encola un mensaje para el suscriptor sin bloquear. Toma c.mu y no
@@ -179,11 +182,22 @@ func (s *Servidor) manejarSuscripcionHTTP(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	kid, credencial := credencialHTTP(r.Header.Get("Authorization"))
+	d, err := s.autenticar(kid, credencial, seguridad.Cabecera{Tipo: seguridad.TipoSuscribir, Topico: topico})
+	if err == nil && d != nil && !permitido(normalizado, d.Suscribe) {
+		err = errSinPermiso
+	}
+	if err != nil {
+		s.rechazarHTTP(w, "Suscripción", normalizado, kid, err)
+		return
+	}
+
 	clienteID := nuevoIDSuscriptor()
 	cliente := &Cliente{
-		ID:      clienteID,
-		Canal:   make(chan Mensaje, s.cfg.TamBufferSuscriptorHTTP),
-		cerrado: false,
+		ID:          clienteID,
+		Canal:       make(chan Mensaje, s.cfg.TamBufferSuscriptorHTTP),
+		cerrado:     false,
+		dispositivo: d,
 	}
 
 	// Registrar respetando el máximo de suscripciones (falencia 66)
@@ -199,6 +213,9 @@ func (s *Servidor) manejarSuscripcionHTTP(w http.ResponseWriter, r *http.Request
 	s.clientesPorTopico[normalizado][clienteID] = cliente
 	s.clientesPorID[clienteID] = cliente
 	s.muHTTP.Unlock()
+	if d != nil && !s.acceso.vigente(d) {
+		cliente.cerrar() // lo quitaron mientras se suscribía
+	}
 
 	// Configurar cabeceras SSE antes de escribir el status
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -271,6 +288,11 @@ func (s *Servidor) manejarSuscripcionHTTP(w http.ResponseWriter, r *http.Request
 				s.logf(LOG_HTTP, "Canal cerrado para cliente - ID: %s", clienteID)
 				return
 			}
+			msg, err := s.cifrarPara(d, msg)
+			if err != nil {
+				s.logf(LOG_HTTP, "Error - No se pudo cifrar el mensaje: %v", err)
+				continue
+			}
 			jsonBytes, err := json.Marshal(msg)
 			if err != nil {
 				s.logf(LOG_HTTP, "Error - No se pudo serializar mensaje: %v", err)
@@ -291,6 +313,27 @@ func (s *Servidor) manejarSuscripcionHTTP(w http.ResponseWriter, r *http.Request
 				return
 			}
 			flusher.Flush()
+		}
+	}
+}
+
+// rechazarHTTP responde 401 si el pedido no está autenticado y 403 si no tiene
+// permiso.
+func (s *Servidor) rechazarHTTP(w http.ResponseWriter, que, topico, kid string, err error) {
+	s.logf(LOG_HTTP, "Error - %s rechazada en %s (%q): %v", que, topico, kid, err)
+	codigo := http.StatusUnauthorized
+	if errors.Is(err, errSinPermiso) {
+		codigo = http.StatusForbidden
+	}
+	http.Error(w, err.Error(), codigo)
+}
+
+func (s *Servidor) desconectarHTTP(afuera map[*autorizado]bool) {
+	s.muHTTP.Lock()
+	defer s.muHTTP.Unlock()
+	for _, c := range s.clientesPorID {
+		if afuera[c.dispositivo] {
+			c.cerrar() // la suscripción termina al ver el canal cerrado
 		}
 	}
 }
@@ -331,6 +374,13 @@ func (s *Servidor) manejarPublicacionHTTP(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	kid := mensaje.KID
+	repetido, err := s.admitir(&mensaje)
+	if err != nil {
+		s.rechazarHTTP(w, "Publicación", topicoQuery, kid, err)
+		return
+	}
+
 	mensajeTopico, err := middleware.NormalizarYValidarTopico(mensaje.Topico, false)
 	if err != nil {
 		http.Error(w, "Topico invalido", http.StatusBadRequest)
@@ -351,7 +401,7 @@ func (s *Servidor) manejarPublicacionHTTP(w http.ResponseWriter, r *http.Request
 	mensaje.Topico = mensajeTopico
 
 	// enviar a los protocolos
-	if mensaje.Original {
+	if mensaje.Original && !repetido {
 		mensaje.Original = false
 		s.distribuir(LOG_HTTP, mensaje, true, true, true)
 	}
@@ -382,10 +432,18 @@ func (s *Servidor) manejarDesuscripcionHTTP(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	kid, credencial := credencialHTTP(r.Header.Get("Authorization"))
+	d, err := s.autenticar(kid, credencial, seguridad.Cabecera{
+		Tipo: seguridad.TipoDesuscribir, Topico: topico, MensajeID: clienteID})
+	if err != nil {
+		s.rechazarHTTP(w, "Baja", normalizado, kid, err)
+		return
+	}
+
 	s.muHTTP.Lock()
 	var clienteEncontrado *Cliente
 	if clientes, exists := s.clientesPorTopico[normalizado]; exists {
-		if cliente, existe := clientes[clienteID]; existe {
+		if cliente, existe := clientes[clienteID]; existe && cliente.dispositivo == d {
 			clienteEncontrado = cliente
 			delete(clientes, clienteID)
 			if len(clientes) == 0 {
